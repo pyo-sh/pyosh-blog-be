@@ -1,6 +1,8 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { tmpdir } from "node:os";
+import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@src/db/client";
@@ -231,6 +233,146 @@ describe("Asset Routes", () => {
         ).toEqual(before.sort());
       }
     });
+
+    it.each(["metadata-first", "file-first"])(
+      "rejects incomplete closing boundaries (%s) before reserving or writing assets",
+      async (order) => {
+        const file = {
+          fieldName: "files",
+          fileName: "boundary.png",
+          content: TINY_PNG,
+          mimeType: "image/png",
+        };
+        const metadata = {
+          name: "metadata",
+          value: JSON.stringify([{ attachmentId: randomUUID() }]),
+        };
+        const closing = Buffer.from(`--${boundary}--\r\n`);
+        const complete = buildMultipart([file], boundary, [metadata]);
+        const prefix =
+          order === "metadata-first"
+            ? complete.subarray(0, -closing.length)
+            : Buffer.concat([
+                buildMultipart([file], boundary).subarray(0, -closing.length),
+                buildMultipart([], boundary, [metadata]).subarray(
+                  0,
+                  -closing.length,
+                ),
+              ]);
+        const before = (
+          await fs.readdir(uploadDir, { recursive: true })
+        ).sort();
+        const permanent = vi.spyOn(AssetService.prototype, "uploadAssets");
+        const temporary = vi.spyOn(
+          AssetService.prototype,
+          "uploadTemporaryAsset",
+        );
+        try {
+          for (const suffix of [
+            "",
+            "-",
+            `--${boundary.slice(0, -1)}`,
+            `--${boundary}`,
+            `--${boundary}-`,
+            `--${boundary}\r`,
+            `--${boundary}\r\n`,
+          ]) {
+            for (const url of ["/assets/upload", "/assets/upload/temporary"]) {
+              const result = await app.inject({
+                method: "POST",
+                url,
+                headers: {
+                  cookie: authCookie,
+                  "content-type": `multipart/form-data; boundary=${boundary}`,
+                },
+                payload: Readable.from(
+                  (async function* () {
+                    yield prefix;
+                    yield Buffer.from(suffix);
+                    await delay(10);
+                  })(),
+                ),
+              });
+              expect(
+                result.statusCode,
+                `${url}: ${JSON.stringify(suffix)}`,
+              ).toBe(
+                url.endsWith("temporary") &&
+                  suffix.startsWith(`--${boundary}\r`)
+                  ? 413
+                  : 400,
+              );
+              if (result.statusCode === 400) {
+                expect(result.json().message).toBe(
+                  "Multipart body ended unexpectedly.",
+                );
+              }
+              expect(await db.select().from(assetTable)).toHaveLength(0);
+              expect(
+                (await fs.readdir(uploadDir, { recursive: true })).sort(),
+              ).toEqual(before);
+            }
+          }
+          expect(permanent).not.toHaveBeenCalled();
+          expect(temporary).not.toHaveBeenCalled();
+        } finally {
+          permanent.mockRestore();
+          temporary.mockRestore();
+        }
+      },
+    );
+
+    it.each(["", "\r\n"])(
+      "accepts complete closing boundaries with trailing %j across chunks",
+      async (trailing) => {
+        for (const url of ["/assets/upload", "/assets/upload/temporary"]) {
+          const payload = buildMultipart(
+            [
+              {
+                fieldName: "files",
+                fileName: "complete.png",
+                content: TINY_PNG,
+                mimeType: "image/png",
+              },
+            ],
+            boundary,
+            [
+              {
+                name: "metadata",
+                value: JSON.stringify([{ attachmentId: randomUUID() }]),
+              },
+            ],
+          );
+          const closing = Buffer.from(`--${boundary}`);
+          const result = await app.inject({
+            method: "POST",
+            url,
+            headers: {
+              cookie: authCookie,
+              "content-type": `multipart/form-data; boundary="${boundary}"`,
+            },
+            payload: Readable.from(
+              (async function* () {
+                yield payload.subarray(0, -`--${boundary}--\r\n`.length);
+                // Split the boundary token across network chunks.
+                for (const byte of closing) yield Buffer.from([byte]);
+                yield Buffer.from(`--${trailing}`);
+                await delay(10);
+              })(),
+            ),
+          });
+          expect(result.statusCode).toBe(201);
+          const asset = result.json().assets[0];
+          const [row] = await db
+            .select()
+            .from(assetTable)
+            .where(eq(assetTable.id, asset.id));
+          expect(
+            await fs.readFile(path.join(uploadDir, row.storageKey)),
+          ).toEqual(TINY_PNG);
+        }
+      },
+    );
 
     it.each(["text/plain", "application/json"])(
       "rejects truncated %s metadata even when its retained prefix is valid JSON",

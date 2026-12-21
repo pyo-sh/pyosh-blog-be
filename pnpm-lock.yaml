@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@fastify/multipart@9.4.0':
+    hash: 4d36c30450ea96ef3d6888da80a77324b4ca760e1759b9cfb5e11b93ce8f17e0
+    path: patches/@fastify__multipart@9.4.0.patch
+
 importers:
 
   .:
@@ -21,8 +26,8 @@ importers:
         specifier: ^13.0.2
         version: 13.0.2
       '@fastify/multipart':
-        specifier: ^9.4.0
-        version: 9.4.0
+        specifier: 9.4.0
+        version: 9.4.0(patch_hash=4d36c30450ea96ef3d6888da80a77324b4ca760e1759b9cfb5e11b93ce8f17e0)
       '@fastify/passport':
         specifier: ^3.0.2
         version: 3.0.2
@@ -3489,7 +3494,7 @@ snapshots:
     dependencies:
       dequal: 2.0.3
 
-  '@fastify/multipart@9.4.0':
+  '@fastify/multipart@9.4.0(patch_hash=4d36c30450ea96ef3d6888da80a77324b4ca760e1759b9cfb5e11b93ce8f17e0)':
     dependencies:
       '@fastify/busboy': 3.2.0
       '@fastify/deepmerge': 3.2.0

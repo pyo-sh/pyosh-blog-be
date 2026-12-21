@@ -1,0 +1,18 @@
+diff --git a/index.js b/index.js
+index 283510dc5eb499dfe53b3610c71ecb0306c71892..9095491301e59160f0015da131799c7e345a157f 100644
+--- a/index.js
++++ b/index.js
+@@ -242,12 +242,7 @@ function fastifyMultipart (fastify, options, done) {
+       return new Promise((resolve, reject) => {
+         handle((val) => {
+           if (val instanceof Error) {
+-            if (val.message === 'Unexpected end of multipart data') {
+-              // Stop parsing without throwing an error
+-              resolve(null)
+-            } else {
+-              reject(val)
+-            }
++            reject(val)
+           } else {
+             resolve(val)
+           }

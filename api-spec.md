@@ -152,6 +152,8 @@ Response `204`: no content
 
 `POST /assets/upload` keeps the permanent upload contract (1–5 files, existing metadata and response shape). New permanent and temporary storage keys use a random UUID with an extension derived from the validated MIME type; the supplied filename does not affect storage paths. Existing keys and URLs are preserved. Permanent uploads reserve the Asset row and storage key before writing, then finalize directly to `permanent`. An abandoned reservation without an attachment UUID is recoverable by #131. Synchronous failure compensation can remove the row after the writer has stopped and confirmed file removal. Cleanup of abandoned writers must keep their terminal storage keys until late filesystem I/O can be reconciled, including reservations without an attachment UUID.
 
+Both upload endpoints require a complete closing boundary (`--<boundary>--`, with optional trailing CRLF). A truncated boundary or body returns 400 (`Multipart body ended unexpectedly.`) before any Asset reservation or file write. If a temporary request reaches its part limit first, it returns 413 instead. File and metadata order and network chunk boundaries do not change this contract.
+
 ### POST `/assets/upload/temporary`
 
 Admin session and CSRF token required. Send credentials and `X-CSRF-Token`; fetch the token using `GET /auth/csrf-token`. Use `multipart/form-data` with one `files` file part (maximum 10 MB) and one `metadata` text part (maximum 1 MiB) containing a JSON array with exactly one object. Extra parts return 413 and unexpected field names or truncated metadata or an incomplete multipart body return 400.
