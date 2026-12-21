@@ -6,7 +6,7 @@ import {
   extractAssetReferences,
   resolveAssetDestination,
 } from "@src/services/asset-references";
-import { assetFileExists } from "@src/services/post-assets.service";
+import { createAssetFileChecker } from "@src/services/post-assets.service";
 import { env } from "@src/shared/env";
 
 export interface BackfillEvent {
@@ -27,6 +27,7 @@ function diagnosticUrl(url: string, reason: BackfillEvent["reason"]): string {
   // references need only a post/field/reason diagnostic, never their destination.
   if (reason === "external") return "[external image]";
   if (reason === "pending") return "[pending image]";
+  if (reason === "invalid") return "[invalid image URL]";
   try {
     const parsed = new URL(url);
     parsed.username = "";
@@ -91,6 +92,7 @@ export async function backfillPostAssets(
           if (asset) assets.set(asset.storageKey, asset);
         }
         const expected = new Set<number>();
+        const fileExists = createAssetFileChecker();
         for (const { ref, destination } of resolved) {
           let reason: BackfillEvent["reason"] | undefined;
           if (destination.kind !== "internal") reason = destination.kind;
@@ -106,8 +108,7 @@ export async function backfillPostAssets(
                 : "missing";
             else if (asset.retentionStatus !== "permanent")
               reason = "unavailable";
-            else if (!(await assetFileExists(asset.storageKey)))
-              reason = "missing";
+            else if (!(await fileExists(asset.storageKey))) reason = "missing";
             else expected.add(asset.id);
           }
           if (reason)

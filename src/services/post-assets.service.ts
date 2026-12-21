@@ -24,6 +24,18 @@ export async function assetFileExists(storageKey: string): Promise<boolean> {
   }
 }
 
+/** One physical check per storage key for the lifetime of a locked transaction. */
+export function createAssetFileChecker() {
+  const checks = new Map<string, Promise<boolean>>();
+
+  return (storageKey: string): Promise<boolean> => {
+    if (!checks.has(storageKey))
+      checks.set(storageKey, assetFileExists(storageKey));
+
+    return checks.get(storageKey)!;
+  };
+}
+
 /** Caller holds the post row. Assets are always locked in ascending primary key order. */
 export async function syncPostAssets(
   tx: MySql2Database<typeof schema>,
@@ -74,6 +86,7 @@ export async function syncPostAssets(
     if (asset) assets.set(asset.storageKey, asset);
   }
   const invalid: InvalidAssetReference[] = [];
+  const fileExists = createAssetFileChecker();
   const ids = new Set<number>();
   const promote = new Set<number>();
   for (const { ref, destination } of resolved) {
@@ -107,7 +120,7 @@ export async function syncPostAssets(
       asset.uploadAdminId !== adminId
     )
       reason = "missing";
-    else if (!(await assetFileExists(asset.storageKey))) reason = "missing";
+    else if (!(await fileExists(asset.storageKey))) reason = "missing";
     if (reason) {
       // Preserve already stored broken permanent URLs without retaining a false relation.
       // Temporary/reserved assets never receive the legacy exception.

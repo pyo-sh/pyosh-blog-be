@@ -10,6 +10,9 @@ The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
 - Canonical URLs are `/uploads/{storageKey}`. Query/fragment are ignored for
   identification; percent encoding is decoded once. Keys must match the stored
   key exactly, including case, even with MySQL's case-insensitive collation.
+  Trusted-host scheme-relative URLs are also validated as internal images.
+  Raw URLs that only become an uploads path after browser dot-segment, escape or
+  whitespace normalization are rejected instead of being treated as external.
 - Set `ASSET_PUBLIC_BASES` to a comma-separated list of **actual public API
   origins or proxy bases**, for example `https://api.example.com,https://example.com/api`.
   These accept `https://api.example.com/uploads/key`,
@@ -105,10 +108,15 @@ JSON diagnostics distinguish `external`, `missing`, `ambiguous`, `invalid`,
 `pending` and `unavailable` references. Review these deployment logs for legacy
 exceptions; verification checks every resolvable, present permanent asset while
 leaving historical missing/external files untouched.
-External destinations and pending IDs are omitted from diagnostics; internal URL
+External/invalid destinations and pending IDs are omitted from diagnostics; internal URL
 credentials, query strings and fragments are removed before reporting. Post IDs,
 fields and reasons identify the content requiring inspection without logging
 private signed image URLs.
+
+References are deduplicated by field and parsed URL before validation or
+diagnostics. Each locked transaction checks a storage key's file once, including
+when body and thumbnail use different query strings. Repeating a Markdown image
+definition therefore does not multiply disk checks or error response entries.
 
 #130 and #132 must be released together after integration verification. Merging
 this PR does not publish a release or deploy. Deploy the server before enabling

@@ -48,9 +48,12 @@ export async function extractAssetReferences(input: {
     if (node.type === "definition" && !definitions.has(node.identifier!)) {
       definitions.set(node.identifier!, node.url!);
     }
-    if (node.children) stack.push(...[...node.children].reverse());
+    if (node.children) {
+      for (let index = node.children.length - 1; index >= 0; index--)
+        stack.push(node.children[index]);
+    }
   }
-  const references: AssetReference[] = [];
+  const references = new Map<string, AssetReference>();
   for (const node of nodes) {
     const url =
       node.type === "image"
@@ -58,12 +61,16 @@ export async function extractAssetReferences(input: {
         : node.type === "imageReference"
           ? definitions.get(node.identifier!)
           : undefined;
-    if (url !== undefined) references.push({ field: "contentMd", url });
+    if (url !== undefined)
+      references.set(`contentMd:${url}`, { field: "contentMd", url });
   }
   if (input.thumbnailUrl)
-    references.push({ field: "thumbnailUrl", url: input.thumbnailUrl });
+    references.set(`thumbnailUrl:${input.thumbnailUrl}`, {
+      field: "thumbnailUrl",
+      url: input.thumbnailUrl,
+    });
 
-  return references;
+  return [...references.values()];
 }
 
 export type AssetDestination =
@@ -77,46 +84,89 @@ export function resolveAssetDestination(
   url: string,
   publicBases: readonly string[] = [],
 ): AssetDestination {
+  const browserInput = url
+    .replace(/[\t\r\n]/g, "")
+    .trim()
+    .replace(/\\/g, "/");
+  if (browserInput !== url) {
+    const destination = resolveAssetDestination(browserInput, publicBases);
+
+    return destination.kind === "external" ? destination : { kind: "invalid" };
+  }
   if (/^pending-upload:/i.test(url)) {
     return {
       kind: "pending",
       placeholderId: url.slice("pending-upload:".length),
     };
   }
-  let path: string | undefined;
-  let rawPath = url;
-  let origin: string | undefined;
-  if (/^https?:\/\//i.test(url)) {
-    try {
-      const parsed = new URL(url);
-      if (parsed.username || parsed.password) return { kind: "external" };
-      origin = parsed.origin;
-      // Keep the raw path: URL.pathname would silently normalize dot segments.
-      rawPath = url.replace(/^https?:\/\/[^/?#]+/i, "");
-    } catch {
-      return { kind: "external" };
-    }
+  const relativeOrigin = "https://asset-reference.invalid";
+  const schemeRelative = url.startsWith("//");
+  const absolute = /^https?:/i.test(url);
+  if (absolute && !/^https?:\/\//i.test(url)) return { kind: "invalid" };
+  const rootRelative = url.startsWith("/") && !schemeRelative;
+  if (!absolute && !rootRelative && !schemeRelative)
+    return { kind: "external" };
+  let parsed: URL;
+  try {
+    parsed = new URL(url, relativeOrigin);
+  } catch {
+    return rootRelative && url.startsWith("/uploads/")
+      ? { kind: "invalid" }
+      : { kind: "external" };
   }
-  if (
-    !origin &&
-    (rawPath.startsWith("/uploads/") || /^\/uploads(?:[?#]|$)/.test(rawPath))
-  ) {
-    path = rawPath;
-  }
-  for (const publicBase of publicBases) {
-    const parsed = new URL(publicBase);
-    if (origin && origin !== parsed.origin) continue;
-    const basePath = parsed.pathname.replace(/\/$/, "");
+  if (rootRelative && parsed.origin !== relativeOrigin)
+    return { kind: "external" };
+  const bases = publicBases.map((base) => new URL(base));
+  const basePaths = [
+    ...new Set([
+      ...(rootRelative ? [""] : []),
+      ...bases
+        .filter(
+          (base) =>
+            rootRelative ||
+            (schemeRelative
+              ? base.host === parsed.host
+              : base.origin === parsed.origin),
+        )
+        .map((base) => base.pathname.replace(/\/$/, "")),
+    ]),
+  ];
+  if (!basePaths.length) return { kind: "external" };
+  const isUploads = (pathname: string, basePath: string) => {
     const prefix = `${basePath}/uploads`;
-    if (
-      rawPath.startsWith(`${prefix}/`) ||
-      rawPath.split(/[?#]/, 1)[0] === prefix
-    ) {
-      path = rawPath.slice(basePath.length);
-      break;
-    }
+    const pathOnly = pathname.split(/[?#]/, 1)[0];
+
+    return pathOnly === prefix || pathOnly.startsWith(`${prefix}/`);
+  };
+  // Keep the raw path for validation, but inspect browser-normalized and decoded
+  // paths too: dot segments or encoded prefixes must never escape validation.
+  const rawPath = rootRelative
+    ? url
+    : schemeRelative
+      ? url.replace(/^\/\/[^/?#]*/, "")
+      : url.replace(/^https?:\/\/[^/?#]*/i, "");
+  const normalizedPaths = [parsed.pathname];
+  try {
+    normalizedPaths.push(
+      new URL(decodeURIComponent(parsed.pathname), relativeOrigin).pathname,
+    );
+  } catch {
+    /* malformed encoding is rejected below when inside uploads */
   }
-  if (path === undefined) return { kind: "external" };
+  const matchingBases = basePaths.filter((basePath) =>
+    isUploads(rawPath, basePath),
+  );
+  if (!matchingBases.length) {
+    return basePaths.some((basePath) =>
+      normalizedPaths.some((pathname) => isUploads(pathname, basePath)),
+    )
+      ? { kind: "invalid" }
+      : { kind: "external" };
+  }
+  if (matchingBases.length > 1 || parsed.username || parsed.password)
+    return { kind: "invalid" };
+  const path = rawPath.slice(matchingBases[0].length);
+  if (!path.startsWith("/uploads/")) return { kind: "invalid" };
   const encodedKey = path.slice("/uploads/".length).split(/[?#]/, 1)[0];
   try {
     // Encoded separators, repeated encodings and dot segments are ambiguous across proxies.

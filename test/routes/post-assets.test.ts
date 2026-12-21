@@ -1,4 +1,5 @@
 import { mkdir, writeFile, unlink } from "node:fs/promises";
+import * as disk from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { FastifyInstance } from "fastify";
@@ -42,6 +43,10 @@ vi.hoisted(() => {
     "https://api.pyosh.com,https://site.test/api,https://site.test",
   );
 });
+
+vi.mock("node:fs/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:fs/promises")>()),
+}));
 
 describe("Post asset transactions (Fastify / MySQL)", () => {
   let app: FastifyInstance;
@@ -254,6 +259,64 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     ).toBe(400);
   });
 
+  it("rejects URLs that normalize into a trusted uploads namespace before bypassing ownership or promotion", async () => {
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    for (const prefix of [
+      "https://api.pyosh.com/other/../uploads",
+      "https://api.pyosh.com/other/%2e%2e/uploads",
+      "/other/../uploads",
+      "/other/%2e%2e/uploads",
+      "/api/other/../uploads",
+    ]) {
+      const result = await create({
+        contentMd: `![](${prefix}/${a.storageKey})`,
+      });
+      expect(result.statusCode, result.body).toBe(400);
+      expect(result.json().invalidReferences[0].reason).toBe("invalid");
+    }
+    expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+      "temporary",
+    );
+    expect(await db.select().from(postAssetTable)).toEqual([]);
+  });
+
+  it("bounds repeated-definition validation, file checks, diagnostics and error responses", async () => {
+    const a = await asset();
+    const contentMd = "![][image]\n".repeat(2000) + `\n[image]: ${a.url}`;
+    const stat = vi.spyOn(disk, "stat");
+    const result = await create({
+      contentMd,
+      thumbnailUrl: `${a.url}?thumbnail=true`,
+    });
+    expect(result.statusCode, result.body).toBe(201);
+    expect(stat).toHaveBeenCalledTimes(1);
+    stat.mockClear();
+    await backfillPostAssets(db);
+    expect(stat).toHaveBeenCalledTimes(1);
+    const missingContent =
+      "![][image]\n".repeat(2000) + "\n[image]: /uploads/missing.png";
+    const unavailable = await create({ contentMd: missingContent });
+    expect(unavailable.statusCode).toBe(409);
+    expect(unavailable.json().invalidReferences).toHaveLength(1);
+    expect(unavailable.body.length).toBeLessThan(1000);
+    const missing = await seedPost(categoryId, { contentMd: missingContent });
+    const events: BackfillEvent[] = [];
+    await backfillPostAssets(db, { report: (event) => events.push(event) });
+    expect(events.filter((event) => event.postId === missing.id)).toHaveLength(
+      1,
+    );
+    const pending = await create({
+      contentMd:
+        "![][image]\n".repeat(2000) + "\n[image]: pending-upload:repeated",
+    });
+    expect(pending.statusCode).toBe(400);
+    expect(pending.json().invalidReferences).toHaveLength(1);
+  });
+
   it.each([
     ["temporary", "expired"],
     ["reserved", "uploading"],
@@ -464,7 +527,7 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
       visibility: "private",
       status: "draft",
       contentMd:
-        "![](https://user:credential@private.test/signed-secret-path?token=query-secret#fragment-secret)",
+        "![](https://user:credential@private.test/signed-secret-path?token=query-secret#fragment-secret) ![](//user:credential@api.pyosh.com/uploads/missing.png)",
       thumbnailUrl:
         "https://api.pyosh.com/uploads/missing.png?token=internal-secret#hash-secret",
     });
