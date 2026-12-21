@@ -260,7 +260,7 @@ export class FileStorageService {
   async writePreparedFile(storageKey: string, buffer: Buffer): Promise<void> {
     const filePath = this.getFilePath(storageKey);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await this.deleteStagedFiles(storageKey);
+    await this.clearStagingDirectory(storageKey);
     let matches = false;
     try {
       const existing = await fs.readFile(filePath);
@@ -278,10 +278,9 @@ export class FileStorageService {
     } else {
       // A writer whose database connection has been lost cannot truncate a completed file.
       // Only publish a complete, synchronized file using an atomic rename on the same filesystem.
-      const stagingPath = path.join(
-        path.dirname(filePath),
-        `${this.stagingPrefix(storageKey)}${randomUUID()}.upload`,
-      );
+      const stagingDirectory = this.stagingDirectory(storageKey);
+      await fs.mkdir(stagingDirectory, { recursive: true });
+      const stagingPath = path.join(stagingDirectory, `${randomUUID()}.upload`);
       const file = await fs.open(stagingPath, "wx");
       try {
         try {
@@ -291,9 +290,11 @@ export class FileStorageService {
           await file.close();
         }
         await fs.rename(stagingPath, filePath);
+        await this.removeEmptyDirectory(stagingDirectory);
       } catch (error) {
         try {
           await this.unlinkIfExists(stagingPath);
+          await this.removeEmptyDirectory(stagingDirectory);
         } catch (cleanupError) {
           console.error(
             `Failed to clean staging file: ${stagingPath}`,
@@ -321,49 +322,19 @@ export class FileStorageService {
   async deleteFile(storageKey: string): Promise<void> {
     const filePath = this.getFilePath(storageKey);
 
-    await this.deleteStagedFiles(storageKey);
+    await this.clearStagingDirectory(storageKey);
     await this.unlinkIfExists(filePath);
     // Persist the unlink before callers finalize a deletion. If an earlier attempt
     // already removed the file or directory, synchronize the nearest existing parent.
-    let directory = path.dirname(path.resolve(filePath));
-    while (true) {
-      try {
-        await this.syncDirectory(directory);
-        break;
-      } catch (error) {
-        const parent = path.dirname(directory);
-        if (
-          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
-          parent === directory
-        )
-          throw error;
-        directory = parent;
-      }
-    }
+    await this.syncNearestDirectory(path.dirname(path.resolve(filePath)));
   }
 
   /** Remove only abandoned staging files belonging to a recorded storage key. */
   async deleteStagedFiles(storageKey: string): Promise<void> {
-    const directory = path.dirname(this.getFilePath(storageKey));
-    let entries: string[];
-    try {
-      entries = await fs.readdir(directory);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    const prefix = this.stagingPrefix(storageKey);
-    const attempts = entries.filter(
-      (name) =>
-        name.startsWith(prefix) &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.upload$/.test(
-          name.slice(prefix.length),
-        ),
+    await this.clearStagingDirectory(storageKey);
+    await this.syncNearestDirectory(
+      path.dirname(path.resolve(this.getFilePath(storageKey))),
     );
-    await Promise.all(
-      attempts.map((name) => this.unlinkIfExists(path.join(directory, name))),
-    );
-    if (attempts.length) await this.syncDirectory(directory);
   }
 
   /**
@@ -387,8 +358,58 @@ export class FileStorageService {
     await fs.mkdir(this.uploadDir, { recursive: true });
   }
 
-  private stagingPrefix(storageKey: string): string {
-    return `.${createHash("sha256").update(storageKey).digest("hex")}.`;
+  private stagingDirectory(storageKey: string): string {
+    const keyDigest = createHash("sha256").update(storageKey).digest("hex");
+
+    return path.join(
+      path.dirname(this.getFilePath(storageKey)),
+      `.${keyDigest}.upload`,
+    );
+  }
+
+  private async clearStagingDirectory(storageKey: string): Promise<void> {
+    const directory = this.stagingDirectory(storageKey);
+    let entries: string[];
+    try {
+      entries = await fs.readdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const attempts = entries.filter((name) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.upload$/.test(
+        name,
+      ),
+    );
+    await Promise.all(
+      attempts.map((name) => this.unlinkIfExists(path.join(directory, name))),
+    );
+    await this.removeEmptyDirectory(directory);
+  }
+
+  private async removeEmptyDirectory(directory: string): Promise<void> {
+    try {
+      await fs.rmdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async syncNearestDirectory(directory: string): Promise<void> {
+    while (true) {
+      try {
+        await this.syncDirectory(directory);
+        break;
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if (
+          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+          parent === directory
+        )
+          throw error;
+        directory = parent;
+      }
+    }
   }
 
   private async unlinkIfExists(filePath: string): Promise<void> {

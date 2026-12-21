@@ -189,6 +189,38 @@ describe("Asset Routes", () => {
       expect(await db.select().from(assetTable)).toHaveLength(0);
     });
 
+    it.each(["text/plain", "application/json"])(
+      "rejects truncated %s metadata even when its retained prefix is valid JSON",
+      async (contentType) => {
+        const metadata = JSON.stringify([{ attachmentId: randomUUID() }]);
+        const value =
+          metadata.padEnd(1024 * 1024, " ") + "invalid trailing content";
+        const payload = buildMultipart(
+          [
+            {
+              fieldName: "files",
+              fileName: "editor.png",
+              content: TINY_PNG,
+              mimeType: "image/png",
+            },
+          ],
+          boundary,
+          [{ name: "metadata", value, contentType }],
+        );
+        const result = await app.inject({
+          method: "POST",
+          url: "/assets/upload/temporary",
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload,
+        });
+        expect(result.statusCode).toBe(400);
+        expect(await db.select().from(assetTable)).toHaveLength(0);
+      },
+    );
+
     it("rejects duplicate metadata even when Fastify parses one part as JSON", async () => {
       const id = randomUUID();
       const metadata = JSON.stringify([{ attachmentId: id }]);
@@ -772,8 +804,12 @@ describe("Asset Routes", () => {
       const filePath = path.join(uploadDir, reserved.storageKey);
       const dir = path.dirname(filePath);
       await fs.mkdir(dir, { recursive: true });
-      const prefix = `.${createHash("sha256").update(reserved.storageKey).digest("hex")}.`;
-      const abandoned = path.join(dir, `${prefix}${randomUUID()}.upload`);
+      const stagingDirectory = path.join(
+        dir,
+        `.${createHash("sha256").update(reserved.storageKey).digest("hex")}.upload`,
+      );
+      await fs.mkdir(stagingDirectory);
+      const abandoned = path.join(stagingDirectory, `${randomUUID()}.upload`);
       await fs.writeFile(abandoned, TINY_PNG.subarray(0, 7));
       expect(
         (
@@ -830,9 +866,9 @@ describe("Asset Routes", () => {
         resume();
         expect(await stale).toMatchObject({ message: "stale writer failed" });
         expect(await fs.readFile(filePath)).toEqual(TINY_PNG);
-        expect(
-          (await fs.readdir(dir)).filter((name) => name.startsWith(prefix)),
-        ).toEqual([]);
+        await expect(fs.stat(stagingDirectory)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
         expect((await upload(id)).json()).toEqual(retry.json());
       } finally {
         resume();
@@ -840,6 +876,41 @@ describe("Asset Routes", () => {
         readSpy.mockRestore();
         openSpy.mockRestore();
       }
+    });
+
+    it("cleans staging files for a known key without scanning the monthly directory or affecting other files", async () => {
+      const id = randomUUID();
+      expect((await upload(id)).statusCode).toBe(201);
+      const [asset] = await db.select().from(assetTable);
+      const filePath = path.join(uploadDir, asset.storageKey);
+      const directory = path.dirname(filePath);
+      const stagingDirectory = path.join(
+        directory,
+        `.${createHash("sha256").update(asset.storageKey).digest("hex")}.upload`,
+      );
+      const otherDirectory = path.join(
+        directory,
+        `.${createHash("sha256").update("other-key").digest("hex")}.upload`,
+      );
+      await fs.mkdir(stagingDirectory);
+      await fs.mkdir(otherDirectory);
+      const abandoned = path.join(stagingDirectory, `${randomUUID()}.upload`);
+      const unrelated = path.join(otherDirectory, `${randomUUID()}.upload`);
+      await fs.writeFile(abandoned, TINY_PNG);
+      await fs.writeFile(unrelated, TINY_PNG);
+      const read = vi.spyOn(fs, "readdir");
+      try {
+        await new FileStorageService().deleteStagedFiles(asset.storageKey);
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(read).toHaveBeenCalledWith(stagingDirectory);
+      } finally {
+        read.mockRestore();
+      }
+      expect(await fs.readFile(filePath)).toEqual(TINY_PNG);
+      expect(await fs.readFile(unrelated)).toEqual(TINY_PNG);
+      await expect(fs.stat(stagingDirectory)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
     });
 
     it("keeps a reservation until the containing date directories are synchronized", async () => {

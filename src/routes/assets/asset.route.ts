@@ -148,7 +148,10 @@ async function readUpload(
       } else {
         if (strictField && part.fieldname === "metadata") {
           metadataParts++;
-          invalidMetadata ||= typeof part.value !== "string";
+          invalidMetadata ||=
+            typeof part.value !== "string" ||
+            part.valueTruncated ||
+            part.fieldnameTruncated;
         }
         appendMultipartField(fields, part.fieldname, part.value);
       }
@@ -158,6 +161,26 @@ async function readUpload(
       throw HttpError.payloadTooLarge(
         `파일 수가 제한을 초과했습니다. 최대 ${maxFiles}개`,
       );
+    }
+    if (strictField) {
+      if (
+        error instanceof fastify.multipartErrors.FieldsLimitError ||
+        error instanceof fastify.multipartErrors.PartsLimitError
+      ) {
+        throw HttpError.payloadTooLarge(
+          "Multipart field or part limit exceeded.",
+        );
+      }
+      if (
+        error instanceof fastify.multipartErrors.PrototypeViolationError ||
+        error instanceof
+          fastify.multipartErrors.InvalidMultipartContentTypeError ||
+        (error instanceof Error &&
+          "code" in error &&
+          error.code === "FST_INVALID_JSON_FIELD_ERROR")
+      ) {
+        throw HttpError.badRequest("Invalid multipart metadata.");
+      }
     }
     throw error;
   }
