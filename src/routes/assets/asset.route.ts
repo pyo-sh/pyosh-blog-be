@@ -1,4 +1,4 @@
-import { FastifyPluginAsync, FastifyInstance } from "fastify";
+import { FastifyPluginAsync, FastifyInstance, FastifyRequest } from "fastify";
 import { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import {
@@ -9,6 +9,8 @@ import {
   assetListQuerySchema,
   assetListResponseSchema,
   uploadAssetsResponseSchema,
+  temporaryUploadResponseSchema,
+  temporaryUploadConflictSchema,
   assetResponseSchema,
   bulkUpdateAssetCategoryBodySchema,
   createAssetCategoryBodySchema,
@@ -127,6 +129,116 @@ function buildUploadMetadata(
   return metadata;
 }
 
+async function readUpload(
+  request: FastifyRequest,
+  fastify: FastifyInstance,
+  maxFiles: number,
+  strictField = false,
+) {
+  const bufferedFiles = [];
+  const fields: MultipartFieldMap = new Map();
+  let invalidField = false;
+  let metadataParts = 0;
+  let invalidMetadata = false;
+  try {
+    const limits = strictField
+      ? { files: maxFiles, fields: 1, parts: 2 }
+      : { files: maxFiles };
+    for await (const part of request.parts({ limits })) {
+      if (part.type === "file") {
+        invalidField ||= strictField && part.fieldname !== "files";
+        bufferedFiles.push(await FileStorageService.bufferFile(part));
+      } else {
+        if (strictField) {
+          metadataParts++;
+          invalidMetadata ||=
+            part.fieldname !== "metadata" ||
+            typeof part.value !== "string" ||
+            part.valueTruncated ||
+            part.fieldnameTruncated;
+          if (invalidMetadata) continue;
+        }
+        appendMultipartField(fields, part.fieldname, part.value);
+      }
+    }
+  } catch (error) {
+    if (error instanceof fastify.multipartErrors.FilesLimitError) {
+      throw HttpError.payloadTooLarge(
+        `파일 수가 제한을 초과했습니다. 최대 ${maxFiles}개`,
+      );
+    }
+    if (
+      error instanceof Error &&
+      error.message === "Multipart: Boundary not found"
+    ) {
+      throw HttpError.badRequest("Multipart boundary is required.");
+    }
+    if (
+      error instanceof Error &&
+      ([
+        "Unexpected end of multipart data",
+        "Part terminated early due to unexpected end of multipart data",
+        "Preamble terminated early due to unexpected end of multipart data",
+      ].includes(error.message) ||
+        ("code" in error && error.code === "ERR_STREAM_PREMATURE_CLOSE"))
+    ) {
+      throw HttpError.badRequest("Multipart body ended unexpectedly.");
+    }
+    if (strictField) {
+      if (
+        error instanceof fastify.multipartErrors.FieldsLimitError ||
+        error instanceof fastify.multipartErrors.PartsLimitError
+      ) {
+        throw HttpError.payloadTooLarge(
+          "Temporary upload accepts at most one files part and one metadata part.",
+        );
+      }
+      if (
+        error instanceof fastify.multipartErrors.PrototypeViolationError ||
+        error instanceof
+          fastify.multipartErrors.InvalidMultipartContentTypeError ||
+        (error instanceof Error &&
+          "code" in error &&
+          error.code === "FST_INVALID_JSON_FIELD_ERROR")
+      ) {
+        throw HttpError.badRequest("Invalid multipart metadata.");
+      }
+    }
+    throw error;
+  }
+  if (!bufferedFiles.length || invalidField)
+    throw HttpError.badRequest("No valid file to upload.");
+  if (strictField && (metadataParts !== 1 || invalidMetadata)) {
+    throw HttpError.badRequest("Exactly one text metadata part is required.");
+  }
+
+  return { bufferedFiles, fields };
+}
+
+function parseTemporaryMetadata(fields: MultipartFieldMap) {
+  const raw = fields.get("metadata");
+  if (!raw || raw.length !== 1) {
+    throw HttpError.badRequest("Exactly one metadata array is required.");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw[0]);
+  } catch {
+    throw HttpError.badRequest("metadata must be valid JSON.");
+  }
+  const result = z
+    .array(z.object({ attachmentId: z.string().uuid() }))
+    .length(1)
+    .safeParse(parsed);
+  if (!result.success)
+    throw HttpError.badRequest("metadata must contain one attachmentId UUID.");
+
+  return {
+    ...parseMetadataJson(raw[0])[0],
+    attachmentId: result.data[0].attachmentId,
+  };
+}
+
 /**
  * Asset 라우트 플러그인
  * AssetService와 AdminService를 의존성으로 받아 라우트 핸들러에서 사용
@@ -167,31 +279,11 @@ export function createAssetRoute(
         },
       },
       async (request, reply) => {
-        // 파일 수신 및 버퍼링
-        // multipart 스트림은 iterator 루프 내에서 즉시 소비해야 hang을 방지할 수 있음
-        const bufferedFiles = [];
-        const fields: MultipartFieldMap = new Map();
-
-        try {
-          for await (const part of request.parts()) {
-            if (part.type === "file") {
-              bufferedFiles.push(await FileStorageService.bufferFile(part));
-            } else {
-              appendMultipartField(fields, part.fieldname, part.value);
-            }
-          }
-        } catch (error) {
-          if (error instanceof fastify.multipartErrors.FilesLimitError) {
-            throw HttpError.payloadTooLarge(
-              `파일 수가 제한을 초과했습니다. 최대 ${MAX_UPLOAD_FILES}개`,
-            );
-          }
-          throw error;
-        }
-
-        if (bufferedFiles.length === 0) {
-          throw HttpError.badRequest("No file to upload.");
-        }
+        const { bufferedFiles, fields } = await readUpload(
+          request,
+          fastify,
+          MAX_UPLOAD_FILES,
+        );
 
         // 파일 업로드 처리
         const assets = await assetService.uploadAssets(
@@ -202,6 +294,45 @@ export function createAssetRoute(
         return reply.status(201).send({
           assets,
         });
+      },
+    );
+
+    typedFastify.post(
+      "/upload/temporary",
+      {
+        onRequest: fastify.csrfProtection,
+        preHandler: requireAdmin(adminService),
+        schema: {
+          tags: ["assets"],
+          summary: "Upload temporary editor attachment",
+          description:
+            "One files part and a JSON array metadata with one attachmentId UUID. Temporary assets expire in 72 hours; retries reuse the attachment key.",
+          security: [{ cookieAuth: [] }],
+          response: {
+            201: temporaryUploadResponseSchema,
+            400: errorResponseSchema,
+            403: errorResponseSchema,
+            409: temporaryUploadConflictSchema,
+            413: errorResponseSchema,
+          },
+        },
+      },
+      async (request, reply) => {
+        const { bufferedFiles, fields } = await readUpload(
+          request,
+          fastify,
+          1,
+          true,
+        );
+        const { attachmentId, ...metadata } = parseTemporaryMetadata(fields);
+        const asset = await assetService.uploadTemporaryAsset(
+          request.admin!.id,
+          attachmentId,
+          bufferedFiles[0],
+          metadata,
+        );
+
+        return reply.status(201).send({ assets: [asset] });
       },
     );
 

@@ -1,7 +1,8 @@
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { imageSize } from "image-size";
+import { SaxesParser } from "saxes";
 import type { MultipartFile } from "@fastify/multipart";
 import { HttpError } from "@src/errors/http-error";
 import { getUploadDir } from "@src/shared/uploads";
@@ -9,7 +10,6 @@ import { getUploadDir } from "@src/shared/uploads";
 /**
  * 파일 저장 설정 상수
  */
-const UPLOAD_DIR = getUploadDir();
 const ALLOWED_MIME_TYPES = [
   "image/jpeg",
   "image/png",
@@ -51,50 +51,118 @@ function validateWebP(buffer: Buffer): boolean {
   );
 }
 
-function decodeXmlEntities(value: string): string {
-  return value.replace(
-    /&#(?:x([0-9a-f]+)|([0-9]+));/gi,
-    (_match, hex, decimal) => {
-      const codePoint = parseInt(hex ?? decimal, hex ? 16 : 10);
-      if (!Number.isFinite(codePoint)) return "";
-
-      try {
-        return String.fromCodePoint(codePoint);
-      } catch {
-        return "";
-      }
-    },
-  );
-}
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const MAX_SVG_DEPTH = 128;
+const SVG_ELEMENTS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "title",
+  "desc",
+  "metadata",
+  "style",
+  "switch",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+  "clipPath",
+  "mask",
+  "pattern",
+  "marker",
+  "filter",
+  "feBlend",
+  "feColorMatrix",
+  "feComponentTransfer",
+  "feComposite",
+  "feConvolveMatrix",
+  "feDiffuseLighting",
+  "feDisplacementMap",
+  "feDistantLight",
+  "feDropShadow",
+  "feFlood",
+  "feFuncA",
+  "feFuncB",
+  "feFuncG",
+  "feFuncR",
+  "feGaussianBlur",
+  "feMerge",
+  "feMergeNode",
+  "feMorphology",
+  "feOffset",
+  "fePointLight",
+  "feSpecularLighting",
+  "feSpotLight",
+  "feTile",
+  "feTurbulence",
+]);
 
 function validateSvg(buffer: Buffer): boolean {
-  const content = buffer.toString("utf8").trimStart();
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    const parser = new SaxesParser({ xmlns: true });
+    let valid = true;
+    let rootSeen = false;
+    let depth = 0;
+    parser.on("error", (error) => {
+      throw error;
+    });
+    // opentagstart fires before namespace resolution, whose cost grows with depth.
+    parser.on("opentagstart", () => {
+      depth++;
+      if (depth > MAX_SVG_DEPTH) throw new Error("SVG nesting limit exceeded.");
+    });
+    parser.on("closetag", () => {
+      depth--;
+    });
+    parser.on("doctype", () => {
+      valid = false;
+    });
+    parser.on("processinginstruction", () => {
+      valid = false;
+    });
+    parser.on("xmldecl", (declaration) => {
+      if (
+        declaration.encoding &&
+        declaration.encoding.toLowerCase() !== "utf-8"
+      )
+        valid = false;
+    });
+    parser.on("opentag", (tag) => {
+      if (!rootSeen) {
+        rootSeen = true;
+        if (tag.local !== "svg") valid = false;
+      }
+      if (
+        (tag.uri !== SVG_NAMESPACE && tag.uri !== "") ||
+        !SVG_ELEMENTS.has(tag.local)
+      )
+        valid = false;
+      for (const attribute of Object.values(tag.attributes)) {
+        if (attribute.uri === "http://www.w3.org/2000/xmlns/") continue;
+        if (
+          /^on/i.test(attribute.local) ||
+          /^(href|src|base)$/i.test(attribute.local) ||
+          /javascript\s*:/i.test(attribute.value)
+        )
+          valid = false;
+      }
+    });
+    parser.write(text).close();
 
-  if (!content.startsWith("<svg") && !content.startsWith("<?xml")) {
+    return valid && rootSeen;
+  } catch {
     return false;
   }
-
-  const decoded = decodeXmlEntities(content);
-  const normalized = decoded.toLowerCase();
-  const hasSvgRoot = /<svg[\s>]/i.test(decoded);
-  const hasScript = /<script[\s>]/i.test(decoded);
-  const hasEventHandler = /\son[a-z]+\s*=/i.test(decoded);
-  const hasJavascriptUrl = /javascript\s*:/i.test(decoded);
-  const hasForeignObject = /<foreignobject[\s>]/i.test(decoded);
-  const hasLinkingAttr = /\s(?:href|xlink:href)\s*=/i.test(decoded);
-  const hasLinkingElement = /<(?:a|use|image|animate|set)\b/i.test(decoded);
-
-  return (
-    hasSvgRoot &&
-    !hasScript &&
-    !hasEventHandler &&
-    !hasJavascriptUrl &&
-    !hasForeignObject &&
-    !hasLinkingAttr &&
-    !hasLinkingElement &&
-    !normalized.includes("<!entity") &&
-    !normalized.includes("<!doctype")
-  );
 }
 
 function validateFileContent(buffer: Buffer, mimeType: string): boolean {
@@ -135,6 +203,7 @@ export interface SaveFileResult {
  * 로컬 디스크에 파일을 저장하고 관리하는 서비스
  */
 export class FileStorageService {
+  private readonly uploadDir = getUploadDir();
   /**
    * MultipartFile을 스트림에서 읽어 BufferedFile로 변환
    * route handler 내 async iterator 루프에서 호출해야 함
@@ -166,12 +235,7 @@ export class FileStorageService {
     };
   }
 
-  /**
-   * 파일을 로컬 디스크에 저장
-   * @param buffered 미리 버퍼링된 파일 데이터
-   * @returns 저장된 파일 정보
-   */
-  async saveFile(buffered: BufferedFile): Promise<SaveFileResult> {
+  prepareFile(buffered: BufferedFile): SaveFileResult {
     // 1. 파일 크기 초과 검증 (multipart plugin 레벨에서 truncate된 경우)
     if (buffered.truncated) {
       throw HttpError.payloadTooLarge(
@@ -205,19 +269,9 @@ export class FileStorageService {
     const now = new Date();
     const year = now.getFullYear().toString();
     const month = (now.getMonth() + 1).toString().padStart(2, "0");
-    const dateDir = path.join(UPLOAD_DIR, year, month);
-
-    // 디렉토리 생성
-    await fs.mkdir(dateDir, { recursive: true });
-
-    // 6. 파일명 생성 (UUID + 확장자)
-    const extension = path.extname(buffered.filename);
+    // 6. Generate a bounded filename from the validated MIME type, independent of the client filename.
+    const extension = `.${buffered.mimetype === "image/svg+xml" ? "svg" : buffered.mimetype.split("/")[1]}`;
     const fileName = `${randomUUID()}${extension}`;
-    const filePath = path.join(dateDir, fileName);
-
-    // 7. 파일 저장
-    await fs.writeFile(filePath, buffer);
-
     // 8. 상대 경로 반환 (storageKey)
     const storageKey = path.posix.join(year, month, fileName);
 
@@ -241,6 +295,65 @@ export class FileStorageService {
     };
   }
 
+  /** Write to the previously reserved storage key. Reuse a complete file on retry. */
+  async writePreparedFile(storageKey: string, buffer: Buffer): Promise<void> {
+    const filePath = this.getFilePath(storageKey);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await this.clearStagingDirectory(storageKey);
+    let matches = false;
+    try {
+      const existing = await fs.readFile(filePath);
+      matches = existing.equals(buffer);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (matches) {
+      const file = await fs.open(filePath, "r+");
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    } else {
+      // A writer whose database connection has been lost cannot truncate a completed file.
+      // Only publish a complete, synchronized file using an atomic rename on the same filesystem.
+      const stagingDirectory = this.stagingDirectory(storageKey);
+      await fs.mkdir(stagingDirectory, { recursive: true });
+      const stagingPath = path.join(stagingDirectory, `${randomUUID()}.upload`);
+      const file = await fs.open(stagingPath, "wx");
+      try {
+        try {
+          await file.writeFile(buffer);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await fs.rename(stagingPath, filePath);
+        await this.removeEmptyDirectory(stagingDirectory);
+      } catch (error) {
+        try {
+          await this.unlinkIfExists(stagingPath);
+          await this.removeEmptyDirectory(stagingDirectory);
+        } catch (cleanupError) {
+          console.error(
+            `Failed to clean staging file: ${stagingPath}`,
+            cleanupError,
+          );
+        }
+        throw error;
+      }
+    }
+    // Flush the file entry and all date-directory entries through the upload root.
+    // Repeat on recovery because a prior attempt may have failed after file synchronization.
+    const uploadRoot = path.resolve(this.uploadDir);
+    let directory = path.dirname(path.resolve(filePath));
+    while (true) {
+      await this.syncDirectory(directory);
+      if (directory === uploadRoot) break;
+      directory = path.dirname(directory);
+    }
+  }
+
   /**
    * 파일 삭제 (idempotent)
    * @param storageKey 저장 키
@@ -248,14 +361,19 @@ export class FileStorageService {
   async deleteFile(storageKey: string): Promise<void> {
     const filePath = this.getFilePath(storageKey);
 
-    try {
-      await fs.unlink(filePath);
-    } catch (error) {
-      // 파일이 없어도 에러 무시 (idempotent)
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw error;
-      }
-    }
+    await this.clearStagingDirectory(storageKey);
+    await this.unlinkIfExists(filePath);
+    // Persist the unlink before callers finalize a deletion. If an earlier attempt
+    // already removed the file or directory, synchronize the nearest existing parent.
+    await this.syncNearestDirectory(path.dirname(path.resolve(filePath)));
+  }
+
+  /** Remove only abandoned staging files belonging to a recorded storage key. */
+  async deleteStagedFiles(storageKey: string): Promise<void> {
+    await this.clearStagingDirectory(storageKey);
+    await this.syncNearestDirectory(
+      path.dirname(path.resolve(this.getFilePath(storageKey))),
+    );
   }
 
   /**
@@ -269,13 +387,84 @@ export class FileStorageService {
       throw HttpError.badRequest("잘못된 파일 경로입니다");
     }
 
-    return path.join(UPLOAD_DIR, storageKey);
+    return path.join(this.uploadDir, storageKey);
   }
 
   /**
    * 업로드 디렉토리 생성 (서버 시작 시 1회 호출)
    */
   async ensureUploadDir(): Promise<void> {
-    await fs.mkdir(UPLOAD_DIR, { recursive: true });
+    await fs.mkdir(this.uploadDir, { recursive: true });
+  }
+
+  private stagingDirectory(storageKey: string): string {
+    const keyDigest = createHash("sha256").update(storageKey).digest("hex");
+
+    return path.join(
+      path.dirname(this.getFilePath(storageKey)),
+      `.${keyDigest}.upload`,
+    );
+  }
+
+  private async clearStagingDirectory(storageKey: string): Promise<void> {
+    const directory = this.stagingDirectory(storageKey);
+    let entries: string[];
+    try {
+      entries = await fs.readdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const attempts = entries.filter((name) =>
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.upload$/.test(
+        name,
+      ),
+    );
+    await Promise.all(
+      attempts.map((name) => this.unlinkIfExists(path.join(directory, name))),
+    );
+    await this.removeEmptyDirectory(directory);
+  }
+
+  private async removeEmptyDirectory(directory: string): Promise<void> {
+    try {
+      await fs.rmdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async syncNearestDirectory(directory: string): Promise<void> {
+    while (true) {
+      try {
+        await this.syncDirectory(directory);
+        break;
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if (
+          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+          parent === directory
+        )
+          throw error;
+        directory = parent;
+      }
+    }
+  }
+
+  private async unlinkIfExists(filePath: string): Promise<void> {
+    try {
+      await fs.unlink(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async syncDirectory(directory: string): Promise<void> {
+    const handle = await fs.open(directory, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
   }
 }

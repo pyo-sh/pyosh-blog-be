@@ -19,12 +19,18 @@ async function staticPlugin(fastify: FastifyInstance) {
     root: uploadDir,
     prefix: UPLOADS_URL_PREFIX,
     decorateReply: false,
+    dotfiles: "ignore", // Upload staging files are private until atomically published.
     maxAge: 30 * 24 * 60 * 60 * 1000, // 30일 (밀리초)
     immutable: true,
     setHeaders(res) {
       // Keep production constrained to same-site while allowing
       // localhost dev ports to embed uploaded images during development.
       res.setHeader("Cross-Origin-Resource-Policy", crossOriginResourcePolicy);
+      // Uploaded documents must not execute scripts or gain a same-origin context on direct navigation.
+      res.setHeader(
+        "Content-Security-Policy",
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'",
+      );
     },
   });
 

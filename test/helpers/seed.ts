@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { TEST_ADMIN_PASSWORD, TEST_ADMIN_USERNAME } from "./app";
 import { db } from "@src/db/client";
@@ -203,7 +204,7 @@ export async function seedAsset(
 ): Promise<typeof assetTable.$inferSelect> {
   const categoryId =
     overrides?.categoryId ?? (await seedAssetCategory({ key: null })).id;
-  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const suffix = randomUUID();
   const values: NewAsset = {
     categoryId,
     storageProvider: "local",

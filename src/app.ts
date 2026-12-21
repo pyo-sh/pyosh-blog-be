@@ -170,6 +170,7 @@ export async function buildApp(): Promise<FastifyInstance> {
         statusCode: error.statusCode,
         error: error.name,
         message: error.message,
+        ...(error.code ? { code: error.code } : {}),
       });
     }
 

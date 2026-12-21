@@ -1,8 +1,11 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
+  check,
   index,
   int,
   mysqlTable,
+  mysqlEnum,
   timestamp,
   uniqueIndex,
   varchar,
@@ -46,9 +49,40 @@ export const assetTable = mysqlTable(
     sizeBytes: int("size_bytes").notNull(),
     width: int("width"),
     height: int("height"),
+    retentionStatus: mysqlEnum("retention_status", [
+      "permanent",
+      "reserved",
+      "temporary",
+      "deleting",
+      "deleted",
+    ])
+      .default("permanent")
+      .notNull(),
+    expiresAt: timestamp("expires_at"),
+    uploadAdminId: int("upload_admin_id"),
+    attachmentId: varchar("attachment_id", { length: 36 }),
+    uploadDigest: varchar("upload_digest", { length: 64 }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (table) => ({
+    localStorageCheck: check(
+      "asset_local_storage_check",
+      sql`${table.storageProvider} = 'local' AND LENGTH(${table.storageKey}) > 0 AND LOCATE(CHAR(92), ${table.storageKey}) = 0
+        AND LEFT(${table.storageKey}, 1) <> '/' AND RIGHT(${table.storageKey}, 1) <> '/'
+        AND LOCATE('//', ${table.storageKey}) = 0
+        AND LOCATE('/./', CONCAT('/', ${table.storageKey}, '/')) = 0
+        AND LOCATE('..', ${table.storageKey}) = 0`,
+    ),
+    storageKeyIdx: uniqueIndex("asset_storage_key_idx").on(table.storageKey),
+    attachmentIdx: uniqueIndex("asset_attachment_idx").on(
+      table.uploadAdminId,
+      table.attachmentId,
+    ),
+    retentionIdx: index("asset_retention_idx").on(
+      table.retentionStatus,
+      table.expiresAt,
+      table.createdAt,
+    ),
     categoryIdIdx: index("asset_category_id_idx").on(table.categoryId),
     displayNameIdx: index("asset_display_name_idx").on(table.displayName),
   }),
