@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { MySql2Database } from "drizzle-orm/mysql2";
 import {
@@ -18,7 +19,7 @@ import {
   calculateOffset,
   type PaginatedResponse,
 } from "@src/shared/pagination";
-import { toUploadUrl, UPLOADS_URL_PREFIX } from "@src/shared/uploads";
+import { toUploadUrl } from "@src/shared/uploads";
 
 export const DEFAULT_ASSET_CATEGORIES = [
   { key: "thumbnail", name: "썸네일", sortOrder: 0 },
@@ -87,6 +88,12 @@ export interface UploadedAsset {
 /**
  * Asset 목록 아이템 (createdAt 포함)
  */
+export interface TemporaryUploadedAsset extends UploadedAsset {
+  attachmentId: string;
+  retentionStatus: "temporary" | "permanent";
+  expiresAt: string | null;
+}
+
 export interface AssetListItem extends UploadedAsset {
   createdAt: string;
 }
@@ -166,6 +173,107 @@ export class AssetService {
     return assets;
   }
 
+  async uploadTemporaryAsset(
+    adminId: number,
+    attachmentId: string,
+    buffered: BufferedFile,
+    metadata: AssetUploadMetadata,
+  ): Promise<TemporaryUploadedAsset> {
+    const canonicalAttachmentId = attachmentId.toLowerCase();
+    const prepared = this.fileStorage.prepareFile(buffered, true);
+    const displayName = this.normalizeDisplayName(metadata.displayName);
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify([
+          buffered.mimetype,
+          displayName,
+          metadata.categoryId ?? null,
+        ]),
+      )
+      .update(buffered.buffer)
+      .digest("hex");
+    const key = and(
+      eq(assetTable.uploadAdminId, adminId),
+      eq(assetTable.attachmentId, canonicalAttachmentId),
+    );
+    const [existing] = await this.db.select().from(assetTable).where(key);
+    if (existing) this.assertUploadKey(existing, digest);
+    if (!existing) {
+      const [uploadMetadata] = await this.prepareUploadMetadata(1, [metadata]);
+      try {
+        // Commit the storage key before any filesystem operation.
+        await this.db.transaction(async (tx) => {
+          const [category] = await tx
+            .select({ id: assetCategoryTable.id })
+            .from(assetCategoryTable)
+            .where(eq(assetCategoryTable.id, uploadMetadata.categoryId))
+            .for("update");
+          if (!category)
+            throw HttpError.badRequest("Asset category not found.");
+          await tx.insert(assetTable).values({
+            ...prepared,
+            ...uploadMetadata,
+            uploadAdminId: adminId,
+            attachmentId: canonicalAttachmentId,
+            uploadDigest: digest,
+            retentionStatus: "reserved",
+          });
+        });
+      } catch (error) {
+        if (!this.isDuplicateEntry(error)) throw error;
+      }
+    }
+
+    try {
+      return await this.db.transaction(async (tx) => {
+        const [asset] = await tx
+          .select()
+          .from(assetTable)
+          .where(key)
+          .for("update", { noWait: true });
+        if (!asset) throw HttpError.internal("Upload reservation missing.");
+        this.assertUploadKey(asset, digest);
+        if (asset.retentionStatus === "reserved") {
+          await this.fileStorage.writePreparedFile(
+            asset.storageKey,
+            buffered.buffer,
+          );
+          const completedAt = Math.floor(Date.now() / 1000) * 1000;
+          const expiresAt = new Date(completedAt + 72 * 60 * 60 * 1000);
+          await tx
+            .update(assetTable)
+            .set({ retentionStatus: "temporary", expiresAt })
+            .where(eq(assetTable.id, asset.id));
+          asset.retentionStatus = "temporary";
+          asset.expiresAt = expiresAt;
+        }
+        const [category] = await tx
+          .select()
+          .from(assetCategoryTable)
+          .where(eq(assetCategoryTable.id, asset.categoryId));
+        if (!category) throw HttpError.internal("Asset category not found.");
+
+        return {
+          ...this.toUploadedAsset(asset, category),
+          attachmentId,
+          retentionStatus: asset.retentionStatus,
+          expiresAt:
+            asset.retentionStatus === "permanent"
+              ? null
+              : asset.expiresAt!.toISOString(),
+        };
+      });
+    } catch (error) {
+      if (this.databaseErrorCode(error) === "ER_LOCK_NOWAIT") {
+        throw HttpError.conflict(
+          "Attachment upload is in progress.",
+          "ASSET_UPLOAD_IN_PROGRESS",
+        );
+      }
+      throw error;
+    }
+  }
+
   /**
    * Asset ID로 조회
    * @param id asset ID
@@ -181,7 +289,9 @@ export class AssetService {
         assetCategoryTable,
         eq(assetTable.categoryId, assetCategoryTable.id),
       )
-      .where(eq(assetTable.id, id));
+      .where(
+        and(eq(assetTable.id, id), eq(assetTable.retentionStatus, "permanent")),
+      );
 
     if (!row?.asset) {
       throw HttpError.notFound(`Asset not found: ${id}`);
@@ -199,44 +309,52 @@ export class AssetService {
    * @param id asset ID
    */
   async deleteAsset(id: number): Promise<void> {
-    // 1. DB에서 asset 조회
-    const asset = await this.getAssetById(id);
-
-    // 2. 실제 파일 삭제 (실패해도 DB는 삭제)
-    try {
-      await this.fileStorage.deleteFile(
-        asset.url.replace(UPLOADS_URL_PREFIX, ""),
-      );
-    } catch (error) {
-      // 파일 삭제 실패는 로그만 남기고 계속 진행
-      console.error(`Failed to delete file: ${asset.url}`, error);
-    }
-
-    // 3. DB 레코드 삭제
-    await this.db.delete(assetTable).where(eq(assetTable.id, id));
+    await this.getAssetById(id);
+    await this.deleteAssets([id]);
   }
 
-  /**
-   * Asset 벌크 삭제 (단일 트랜잭션 DB 삭제, 파일은 best-effort)
-   * @param ids asset ID 배열
-   */
+  /** Hide permanent assets atomically, retaining attachment keys as tombstones. */
   async deleteAssets(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
+    const assets = await this.db.transaction(async (tx) => {
+      const assets = await tx
+        .select()
+        .from(assetTable)
+        .where(
+          and(
+            inArray(assetTable.id, ids),
+            eq(assetTable.retentionStatus, "permanent"),
+          ),
+        )
+        .for("update");
+      for (const asset of assets) {
+        if (asset.attachmentId) {
+          await tx
+            .update(assetTable)
+            .set({ retentionStatus: "deleting", expiresAt: null })
+            .where(eq(assetTable.id, asset.id));
+        } else {
+          await tx.delete(assetTable).where(eq(assetTable.id, asset.id));
+        }
+      }
 
-    // 1. 삭제할 asset storageKey 목록 조회 (파일 삭제용)
-    const assets = await this.db
-      .select({ id: assetTable.id, storageKey: assetTable.storageKey })
-      .from(assetTable)
-      .where(inArray(assetTable.id, ids));
-
-    // 2. 단일 트랜잭션으로 DB 레코드 삭제
-    await this.db.delete(assetTable).where(inArray(assetTable.id, ids));
-
-    // 3. 물리 파일 삭제 (best-effort: 실패 시 로그만 남김)
+      return assets;
+    });
     await Promise.all(
       assets.map(async (asset) => {
         try {
           await this.fileStorage.deleteFile(asset.storageKey);
+          if (asset.attachmentId) {
+            await this.db
+              .update(assetTable)
+              .set({ retentionStatus: "deleted" })
+              .where(
+                and(
+                  eq(assetTable.id, asset.id),
+                  eq(assetTable.retentionStatus, "deleting"),
+                ),
+              );
+          }
         } catch (error) {
           console.error(`Failed to delete file: ${asset.storageKey}`, error);
         }
@@ -406,7 +524,12 @@ export class AssetService {
     const [existing] = await this.db
       .select({ id: assetTable.id })
       .from(assetTable)
-      .where(eq(assetTable.id, args.id))
+      .where(
+        and(
+          eq(assetTable.id, args.id),
+          eq(assetTable.retentionStatus, "permanent"),
+        ),
+      )
       .limit(1);
 
     if (!existing) {
@@ -426,7 +549,12 @@ export class AssetService {
       await this.db
         .update(assetTable)
         .set(updates)
-        .where(eq(assetTable.id, args.id));
+        .where(
+          and(
+            eq(assetTable.id, args.id),
+            eq(assetTable.retentionStatus, "permanent"),
+          ),
+        );
     }
 
     return await this.getAssetById(args.id);
@@ -447,7 +575,12 @@ export class AssetService {
     const existing = await this.db
       .select({ id: assetTable.id })
       .from(assetTable)
-      .where(inArray(assetTable.id, uniqueIds));
+      .where(
+        and(
+          inArray(assetTable.id, uniqueIds),
+          eq(assetTable.retentionStatus, "permanent"),
+        ),
+      );
 
     if (existing.length !== uniqueIds.length) {
       throw HttpError.notFound("One or more assets not found.");
@@ -456,7 +589,12 @@ export class AssetService {
     await this.db
       .update(assetTable)
       .set({ categoryId: args.categoryId })
-      .where(inArray(assetTable.id, uniqueIds));
+      .where(
+        and(
+          inArray(assetTable.id, uniqueIds),
+          eq(assetTable.retentionStatus, "permanent"),
+        ),
+      );
   }
 
   private async savePreparedAsset(
@@ -611,7 +749,7 @@ export class AssetService {
   }
 
   private buildAssetListWhere(query: GetAssetListQuery): SQL | undefined {
-    const conditions: SQL[] = [];
+    const conditions: SQL[] = [eq(assetTable.retentionStatus, "permanent")];
 
     if (query.categoryId !== undefined) {
       conditions.push(eq(assetTable.categoryId, query.categoryId));
@@ -702,12 +840,39 @@ export class AssetService {
     return trimmed;
   }
 
-  private isDuplicateEntry(error: unknown): error is { code: string } {
-    return (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      (error as { code?: string }).code === "ER_DUP_ENTRY"
-    );
+  private assertUploadKey(
+    asset: Asset,
+    digest: string,
+  ): asserts asset is Asset & {
+    retentionStatus: "reserved" | "temporary" | "permanent";
+  } {
+    if (
+      asset.retentionStatus === "deleting" ||
+      asset.retentionStatus === "deleted" ||
+      (asset.retentionStatus === "temporary" &&
+        (!asset.expiresAt || asset.expiresAt.getTime() <= Date.now()))
+    ) {
+      throw HttpError.conflict(
+        "Attachment key has expired.",
+        "ASSET_UPLOAD_EXPIRED",
+      );
+    }
+    if (asset.uploadDigest !== digest) {
+      throw HttpError.conflict(
+        "Attachment key has different content.",
+        "ASSET_UPLOAD_KEY_CONFLICT",
+      );
+    }
+  }
+
+  private databaseErrorCode(error: unknown): string | undefined {
+    if (typeof error !== "object" || error === null) return undefined;
+    const { code, cause } = error as { code?: string; cause?: unknown };
+
+    return code ?? (cause ? this.databaseErrorCode(cause) : undefined);
+  }
+
+  private isDuplicateEntry(error: unknown): boolean {
+    return this.databaseErrorCode(error) === "ER_DUP_ENTRY";
   }
 }

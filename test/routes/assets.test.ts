@@ -1,5 +1,10 @@
 import * as fs from "fs/promises";
 import * as path from "path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { db } from "@src/db/client";
+import { assetTable } from "@src/db/schema";
 import { FastifyInstance } from "fastify";
 import {
   describe,
@@ -93,19 +98,448 @@ function expectRouteHasOnRequestHook(
 describe("Asset Routes", () => {
   let app: FastifyInstance;
   let authCookie: string;
+  let uploadDir: string;
 
   beforeAll(async () => {
+    uploadDir = await fs.mkdtemp(path.join(tmpdir(), "asset-tests-"));
+    vi.stubEnv("UPLOAD_DIR", uploadDir);
     app = await createTestApp();
   });
 
   afterAll(async () => {
     await cleanup(app);
+    await fs.rm(uploadDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   });
 
   beforeEach(async () => {
     await truncateAll();
     await seedAdmin();
     authCookie = await injectAuth(app);
+  });
+
+  describe("POST /assets/upload/temporary", () => {
+    const boundary = "temporary-test-boundary";
+    function upload(
+      attachmentId: string,
+      options: {
+        files?: number;
+        content?: Buffer;
+        metadata?: unknown;
+        omitMetadata?: boolean;
+        cookie?: string;
+        mimeType?: string;
+      } = {},
+    ) {
+      const payload = buildMultipart(
+        Array.from({ length: options.files ?? 1 }, () => ({
+          fieldName: "files",
+          fileName: "editor.png",
+          content: options.content ?? TINY_PNG,
+          mimeType: options.mimeType ?? "image/png",
+        })),
+        boundary,
+        options.omitMetadata
+          ? []
+          : [
+              {
+                name: "metadata",
+                value: JSON.stringify(options.metadata ?? [{ attachmentId }]),
+              },
+            ],
+      );
+      return app.inject({
+        method: "POST",
+        url: "/assets/upload/temporary",
+        headers: {
+          cookie: options.cookie ?? authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+    }
+
+    it("validates count, metadata, authentication, MIME and file contents", async () => {
+      const id = randomUUID();
+      expect((await upload(id, { files: 2 })).statusCode).toBe(413);
+      expect((await upload(id, { files: 6 })).statusCode).toBe(413);
+      expect((await upload(id, { files: 0 })).statusCode).toBe(400);
+      expect((await upload(id, { omitMetadata: true })).statusCode).toBe(400);
+      expect((await upload(id, { metadata: [] })).statusCode).toBe(400);
+      expect(
+        (await upload(id, { metadata: { attachmentId: id } })).statusCode,
+      ).toBe(400);
+      expect((await upload(id, { metadata: [{}] })).statusCode).toBe(400);
+      expect((await upload("invalid")).statusCode).toBe(400);
+      expect((await upload(id, { cookie: "" })).statusCode).toBe(403);
+      expect((await upload(id, { mimeType: "text/plain" })).statusCode).toBe(
+        400,
+      );
+      expect(
+        (await upload(id, { content: Buffer.from("bad") })).statusCode,
+      ).toBe(400);
+      expect(
+        (await upload(id, { content: Buffer.alloc(10 * 1024 * 1024 + 1) }))
+          .statusCode,
+      ).toBe(413);
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+    });
+
+    it("returns static URL, stable expiration, and hides temporary assets from management", async () => {
+      const id = randomUUID();
+      const res = await upload(id);
+      expect(res.statusCode).toBe(201);
+      const asset = res.json().assets[0];
+      expect(asset).toMatchObject({
+        attachmentId: id,
+        retentionStatus: "temporary",
+        mimeType: "image/png",
+        width: 1,
+        height: 1,
+      });
+      expect(Date.parse(asset.expiresAt) - Date.now()).toBeGreaterThan(
+        72 * 3600 * 1000 - 3000,
+      );
+      const retry = await upload(id);
+      expect(retry.json()).toEqual(res.json());
+      expect((await upload(id.toUpperCase())).json().assets[0]).toMatchObject({
+        id: asset.id,
+        attachmentId: id.toUpperCase(),
+        expiresAt: asset.expiresAt,
+      });
+      const rows = await db.select().from(assetTable);
+      expect(rows).toHaveLength(1);
+      expect(asset.url).toBe(`/uploads/${rows[0].storageKey}`);
+      expect(
+        (await app.inject({ method: "GET", url: asset.url })).rawPayload,
+      ).toEqual(TINY_PNG);
+      const permanent = await seedAsset({
+        categoryId: asset.category.id,
+        displayName: "editor",
+      });
+      for (const status of ["reserved", "deleting", "deleted"] as const)
+        await seedAsset({
+          retentionStatus: status,
+          categoryId: asset.category.id,
+          displayName: "editor",
+        });
+      const headers = { cookie: authCookie };
+      const list = await app.inject({
+        method: "GET",
+        url: `/assets?categoryId=${asset.category.id}&q=editor&limit=1`,
+        headers,
+      });
+      expect(list.json().meta.total).toBe(1);
+      expect(list.json().data[0].id).toBe(permanent.id);
+      for (const row of await db.select().from(assetTable)) {
+        if (row.retentionStatus === "permanent") continue;
+        expect(
+          (
+            await app.inject({
+              method: "GET",
+              url: `/assets/${row.id}`,
+              headers,
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await app.inject({
+              method: "PATCH",
+              url: `/assets/${row.id}`,
+              headers,
+              payload: { displayName: "hidden" },
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await app.inject({
+              method: "DELETE",
+              url: `/assets/${row.id}`,
+              headers,
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await app.inject({
+              method: "PATCH",
+              url: "/assets/bulk/category",
+              headers,
+              payload: { ids: [row.id], categoryId: asset.category.id },
+            })
+          ).statusCode,
+        ).toBe(404);
+        await app.inject({
+          method: "DELETE",
+          url: "/assets/bulk",
+          headers,
+          payload: { ids: [row.id] },
+        });
+        expect(
+          (
+            await db.select().from(assetTable).where(eq(assetTable.id, row.id))
+          )[0].retentionStatus,
+        ).toBe(row.retentionStatus);
+      }
+      expect((await upload(id)).json()).toEqual(res.json());
+    });
+
+    it("rejects key conflicts and expired/deleted retries, and scopes keys by administrator", async () => {
+      const id = randomUUID();
+      const first = (await upload(id)).json().assets[0];
+      for (const options of [
+        { metadata: [{ attachmentId: id, displayName: "different" }] },
+        { content: Buffer.concat([TINY_PNG, Buffer.from("x")]) },
+      ]) {
+        const conflict = await upload(id, options);
+        expect(conflict.statusCode).toBe(409);
+        expect(conflict.json().code).toBe("ASSET_UPLOAD_KEY_CONFLICT");
+      }
+      await seedAdmin({ username: "another-admin" });
+      const login = await app.inject({
+        method: "POST",
+        url: "/auth/admin/login",
+        payload: { username: "another-admin", password: "Test12345!" },
+      });
+      const rawCookie = login.headers["set-cookie"]!;
+      const cookie = (
+        Array.isArray(rawCookie) ? rawCookie[0] : rawCookie
+      ).split(";")[0];
+      const second = (await upload(id, { cookie })).json().assets[0];
+      expect(second.id).not.toBe(first.id);
+      expect(second.url).not.toBe(first.url);
+      await db
+        .update(assetTable)
+        .set({ expiresAt: new Date(Date.now() - 1000) })
+        .where(eq(assetTable.id, first.id));
+      expect((await upload(id)).json().code).toBe("ASSET_UPLOAD_EXPIRED");
+      for (const status of ["deleting", "deleted"] as const) {
+        await db
+          .update(assetTable)
+          .set({ retentionStatus: status })
+          .where(eq(assetTable.id, first.id));
+        expect((await upload(id)).json().code).toBe("ASSET_UPLOAD_EXPIRED");
+      }
+      await db
+        .update(assetTable)
+        .set({ retentionStatus: "permanent", expiresAt: null })
+        .where(eq(assetTable.id, second.id));
+      expect((await upload(id, { cookie })).json().assets[0]).toMatchObject({
+        id: second.id,
+        retentionStatus: "permanent",
+        expiresAt: null,
+      });
+      expect(
+        (
+          await app.inject({
+            method: "DELETE",
+            url: `/assets/${second.id}`,
+            headers: { cookie },
+          })
+        ).statusCode,
+      ).toBe(204);
+      expect((await upload(id, { cookie })).json().code).toBe(
+        "ASSET_UPLOAD_EXPIRED",
+      );
+    });
+
+    it("serializes concurrent writes and returns a machine-readable in-progress conflict", async () => {
+      const id = randomUUID();
+      const write = FileStorageService.prototype.writePreparedFile;
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const spy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockImplementationOnce(async function (
+          this: FileStorageService,
+          key,
+          bytes,
+        ) {
+          entered();
+          await blocked;
+          await write.call(this, key, bytes);
+        });
+      const first = upload(id);
+      try {
+        await started;
+        const conflict = await upload(id);
+        expect(conflict.statusCode).toBe(409);
+        expect(conflict.json().code).toBe("ASSET_UPLOAD_IN_PROGRESS");
+      } finally {
+        release();
+      }
+      const response = await first;
+      expect(response.statusCode).toBe(201);
+      expect((await upload(id)).json()).toEqual(response.json());
+      expect(await db.select().from(assetTable)).toHaveLength(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      spy.mockRestore();
+    });
+
+    it("deduplicates simultaneous first requests", async () => {
+      const id = randomUUID();
+      const responses = await Promise.all([upload(id), upload(id)]);
+      for (const response of responses) {
+        expect([201, 409]).toContain(response.statusCode);
+        if (response.statusCode === 409)
+          expect(response.json().code).toBe("ASSET_UPLOAD_IN_PROGRESS");
+      }
+      const retry = await upload(id);
+      expect(retry.statusCode).toBe(201);
+      const [asset] = await db.select().from(assetTable);
+      expect(await db.select().from(assetTable)).toHaveLength(1);
+      expect(retry.json().assets[0].id).toBe(asset.id);
+      expect(await fs.readFile(path.join(uploadDir, asset.storageKey))).toEqual(
+        TINY_PNG,
+      );
+    });
+
+    it("keeps a completed temporary attachment when the HTTP client cancels", async () => {
+      const url = await app.listen({ host: "127.0.0.1", port: 0 });
+      const id = randomUUID();
+      const write = FileStorageService.prototype.writePreparedFile;
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const spy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockImplementationOnce(async function (
+          this: FileStorageService,
+          key,
+          bytes,
+        ) {
+          await write.call(this, key, bytes);
+          entered();
+          await blocked;
+        });
+      const controller = new AbortController();
+      const payload = buildMultipart(
+        [
+          {
+            fieldName: "files",
+            fileName: "editor.png",
+            content: TINY_PNG,
+            mimeType: "image/png",
+          },
+        ],
+        boundary,
+        [{ name: "metadata", value: JSON.stringify([{ attachmentId: id }]) }],
+      );
+      const request = fetch(`${url}/assets/upload/temporary`, {
+        method: "POST",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        body: payload,
+        signal: controller.signal,
+      });
+      try {
+        await started;
+        controller.abort();
+        await expect(request).rejects.toMatchObject({ name: "AbortError" });
+      } finally {
+        release();
+        spy.mockRestore();
+      }
+      await vi.waitFor(async () => {
+        const [asset] = await db.select().from(assetTable);
+        expect(asset.retentionStatus).toBe("temporary");
+        expect(asset.expiresAt).not.toBeNull();
+      });
+      const [asset] = await db.select().from(assetTable);
+      const retry = await upload(id);
+      expect(retry.json().assets[0]).toMatchObject({
+        id: asset.id,
+        expiresAt: asset.expiresAt!.toISOString(),
+      });
+    });
+
+    it("preserves reservation and completion across database transaction failures", async () => {
+      const id = randomUUID();
+      const transaction = db.transaction.bind(db);
+      const spy = vi
+        .spyOn(db, "transaction")
+        .mockRejectedValueOnce(new Error("reservation failed"));
+      try {
+        expect((await upload(id)).statusCode).toBe(500);
+        expect(await db.select().from(assetTable)).toHaveLength(0);
+        spy
+          .mockImplementationOnce(transaction)
+          .mockImplementationOnce(async (callback, config) =>
+            transaction(async (tx) => {
+              await callback(tx);
+              throw new Error("finalization rolled back");
+            }, config),
+          );
+        expect((await upload(id)).statusCode).toBe(500);
+        const [reserved] = await db.select().from(assetTable);
+        expect(reserved.retentionStatus).toBe("reserved");
+        expect(
+          await fs.readFile(path.join(uploadDir, reserved.storageKey)),
+        ).toEqual(TINY_PNG);
+        spy.mockImplementationOnce(async (callback, config) => {
+          await transaction(callback, config);
+          throw new Error("commit acknowledgement lost");
+        });
+        expect((await upload(id)).statusCode).toBe(500);
+        const [completed] = await db.select().from(assetTable);
+        expect(completed.retentionStatus).toBe("temporary");
+        expect((await upload(id)).json().assets[0]).toMatchObject({
+          id: completed.id,
+          expiresAt: completed.expiresAt!.toISOString(),
+        });
+        expect(await db.select().from(assetTable)).toHaveLength(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("recovers a reservation after write failure and a completed file after interrupted finalization", async () => {
+      const id = randomUUID();
+      const write = FileStorageService.prototype.writePreparedFile;
+      const spy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockRejectedValueOnce(new Error("write failed"));
+      expect((await upload(id)).statusCode).toBe(500);
+      const [reserved] = await db.select().from(assetTable);
+      expect(reserved.retentionStatus).toBe("reserved");
+      expect(reserved.expiresAt).toBeNull();
+      spy.mockImplementationOnce(async function (
+        this: FileStorageService,
+        key,
+        bytes,
+      ) {
+        await write.call(this, key, bytes);
+        throw new Error("interrupted after writing file");
+      });
+      expect((await upload(id)).statusCode).toBe(500);
+      expect(
+        await fs.readFile(path.join(uploadDir, reserved.storageKey)),
+      ).toEqual(TINY_PNG);
+      const response = await upload(id);
+      expect(response.statusCode).toBe(201);
+      expect(response.json().assets[0]).toMatchObject({
+        id: reserved.id,
+        url: `/uploads/${reserved.storageKey}`,
+        retentionStatus: "temporary",
+      });
+      expect(await db.select().from(assetTable)).toHaveLength(1);
+      spy.mockRestore();
+    });
   });
 
   // ===== GET /assets =====

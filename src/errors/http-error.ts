@@ -52,7 +52,11 @@ export const HttpStatus = {
 export class HttpError extends Error {
   statusCode: number;
 
-  constructor(statusCode: number, message: string) {
+  constructor(
+    statusCode: number,
+    message: string,
+    readonly code?: string,
+  ) {
     super(message);
     this.name = "HttpError";
     this.statusCode = statusCode;
@@ -78,8 +82,8 @@ export class HttpError extends Error {
     return new HttpError(HttpStatus.PAYLOAD_TOO_LARGE, message);
   }
 
-  static conflict(message: string) {
-    return new HttpError(HttpStatus.CONFLICT, message);
+  static conflict(message: string, code?: string) {
+    return new HttpError(HttpStatus.CONFLICT, message, code);
   }
 
   static internal(message: string) {

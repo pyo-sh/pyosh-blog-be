@@ -185,3 +185,23 @@ export const errorResponseSchema = z.object({
   error: z.string().describe("에러 유형"),
   message: z.string().describe("에러 메시지"),
 });
+
+export const temporaryUploadResponseSchema = z.object({
+  assets: z
+    .array(
+      assetResponseSchema.extend({
+        attachmentId: z.string().uuid(),
+        retentionStatus: z.enum(["temporary", "permanent"]),
+        expiresAt: z.string().datetime().nullable(),
+      }),
+    )
+    .length(1),
+});
+
+export const temporaryUploadConflictSchema = errorResponseSchema.extend({
+  code: z.enum([
+    "ASSET_UPLOAD_IN_PROGRESS",
+    "ASSET_UPLOAD_KEY_CONFLICT",
+    "ASSET_UPLOAD_EXPIRED",
+  ]),
+});

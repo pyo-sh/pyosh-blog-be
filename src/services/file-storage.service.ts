@@ -9,7 +9,6 @@ import { getUploadDir } from "@src/shared/uploads";
 /**
  * 파일 저장 설정 상수
  */
-const UPLOAD_DIR = getUploadDir();
 const ALLOWED_MIME_TYPES = [
   "image/jpeg",
   "image/png",
@@ -135,6 +134,7 @@ export interface SaveFileResult {
  * 로컬 디스크에 파일을 저장하고 관리하는 서비스
  */
 export class FileStorageService {
+  private readonly uploadDir = getUploadDir();
   /**
    * MultipartFile을 스트림에서 읽어 BufferedFile로 변환
    * route handler 내 async iterator 루프에서 호출해야 함
@@ -172,6 +172,16 @@ export class FileStorageService {
    * @returns 저장된 파일 정보
    */
   async saveFile(buffered: BufferedFile): Promise<SaveFileResult> {
+    const prepared = this.prepareFile(buffered);
+    await this.writePreparedFile(prepared.storageKey, buffered.buffer);
+
+    return prepared;
+  }
+
+  prepareFile(
+    buffered: BufferedFile,
+    canonicalExtension = false,
+  ): SaveFileResult {
     // 1. 파일 크기 초과 검증 (multipart plugin 레벨에서 truncate된 경우)
     if (buffered.truncated) {
       throw HttpError.payloadTooLarge(
@@ -205,19 +215,11 @@ export class FileStorageService {
     const now = new Date();
     const year = now.getFullYear().toString();
     const month = (now.getMonth() + 1).toString().padStart(2, "0");
-    const dateDir = path.join(UPLOAD_DIR, year, month);
-
-    // 디렉토리 생성
-    await fs.mkdir(dateDir, { recursive: true });
-
     // 6. 파일명 생성 (UUID + 확장자)
-    const extension = path.extname(buffered.filename);
+    const extension = canonicalExtension
+      ? `.${buffered.mimetype === "image/svg+xml" ? "svg" : buffered.mimetype.split("/")[1]}`
+      : path.extname(buffered.filename);
     const fileName = `${randomUUID()}${extension}`;
-    const filePath = path.join(dateDir, fileName);
-
-    // 7. 파일 저장
-    await fs.writeFile(filePath, buffer);
-
     // 8. 상대 경로 반환 (storageKey)
     const storageKey = path.posix.join(year, month, fileName);
 
@@ -239,6 +241,25 @@ export class FileStorageService {
       width,
       height,
     };
+  }
+
+  /** Write to the previously reserved storage key. Reuse a complete file on retry. */
+  async writePreparedFile(storageKey: string, buffer: Buffer): Promise<void> {
+    const filePath = this.getFilePath(storageKey);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    try {
+      const existing = await fs.readFile(filePath);
+      if (existing.equals(buffer)) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const file = await fs.open(filePath, "w");
+    try {
+      await file.writeFile(buffer);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
   }
 
   /**
@@ -269,13 +290,13 @@ export class FileStorageService {
       throw HttpError.badRequest("잘못된 파일 경로입니다");
     }
 
-    return path.join(UPLOAD_DIR, storageKey);
+    return path.join(this.uploadDir, storageKey);
   }
 
   /**
    * 업로드 디렉토리 생성 (서버 시작 시 1회 호출)
    */
   async ensureUploadDir(): Promise<void> {
-    await fs.mkdir(UPLOAD_DIR, { recursive: true });
+    await fs.mkdir(this.uploadDir, { recursive: true });
   }
 }

@@ -92,6 +92,13 @@
       "when": 1777791700000,
       "tag": "0012_asset_categories",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "5",
+      "when": 1797829625462,
+      "tag": "0013_asset_retention",
+      "breakpoints": true
     }
   ]
 }
