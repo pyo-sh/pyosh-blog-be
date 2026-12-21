@@ -235,10 +235,7 @@ export class FileStorageService {
     };
   }
 
-  prepareFile(
-    buffered: BufferedFile,
-    canonicalExtension = false,
-  ): SaveFileResult {
+  prepareFile(buffered: BufferedFile): SaveFileResult {
     // 1. 파일 크기 초과 검증 (multipart plugin 레벨에서 truncate된 경우)
     if (buffered.truncated) {
       throw HttpError.payloadTooLarge(
@@ -272,10 +269,8 @@ export class FileStorageService {
     const now = new Date();
     const year = now.getFullYear().toString();
     const month = (now.getMonth() + 1).toString().padStart(2, "0");
-    // 6. 파일명 생성 (UUID + 확장자)
-    const extension = canonicalExtension
-      ? `.${buffered.mimetype === "image/svg+xml" ? "svg" : buffered.mimetype.split("/")[1]}`
-      : path.extname(buffered.filename);
+    // 6. Generate a bounded filename from the validated MIME type, independent of the client filename.
+    const extension = `.${buffered.mimetype === "image/svg+xml" ? "svg" : buffered.mimetype.split("/")[1]}`;
     const fileName = `${randomUUID()}${extension}`;
     // 8. 상대 경로 반환 (storageKey)
     const storageKey = path.posix.join(year, month, fileName);

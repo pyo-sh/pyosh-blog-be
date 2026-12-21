@@ -150,11 +150,11 @@ Response `204`: no content
 
 ## Asset uploads
 
-`POST /assets/upload` keeps the permanent upload contract (1–5 files, existing metadata and response shape). Permanent uploads reserve the Asset row and storage key before writing, then finalize directly to `permanent`. An abandoned reservation without an attachment UUID is recoverable by #131. Synchronous failure compensation can remove the row after the writer has stopped and confirmed file removal. Cleanup of abandoned writers must keep their terminal storage keys until late filesystem I/O can be reconciled, including reservations without an attachment UUID.
+`POST /assets/upload` keeps the permanent upload contract (1–5 files, existing metadata and response shape). New permanent and temporary storage keys use a random UUID with an extension derived from the validated MIME type; the supplied filename does not affect storage paths. Existing keys and URLs are preserved. Permanent uploads reserve the Asset row and storage key before writing, then finalize directly to `permanent`. An abandoned reservation without an attachment UUID is recoverable by #131. Synchronous failure compensation can remove the row after the writer has stopped and confirmed file removal. Cleanup of abandoned writers must keep their terminal storage keys until late filesystem I/O can be reconciled, including reservations without an attachment UUID.
 
 ### POST `/assets/upload/temporary`
 
-Admin session and CSRF token required. Send credentials and `X-CSRF-Token`; fetch the token using `GET /auth/csrf-token`. Use `multipart/form-data` with one `files` file part (maximum 10 MB) and one `metadata` text part (maximum 1 MiB) containing a JSON array with exactly one object. Extra parts return 413 and unexpected field names or truncated metadata return 400.
+Admin session and CSRF token required. Send credentials and `X-CSRF-Token`; fetch the token using `GET /auth/csrf-token`. Use `multipart/form-data` with one `files` file part (maximum 10 MB) and one `metadata` text part (maximum 1 MiB) containing a JSON array with exactly one object. Extra parts return 413 and unexpected field names or truncated metadata or an incomplete multipart body return 400.
 
 ```json
 [{"attachmentId":"f94c6984-9143-443b-8a77-cf757c005df9","displayName":"Hero image","categoryId":2}]

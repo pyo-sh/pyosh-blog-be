@@ -181,7 +181,7 @@ export class AssetService {
     metadata: AssetUploadMetadata,
   ): Promise<TemporaryUploadedAsset> {
     const canonicalAttachmentId = attachmentId.toLowerCase();
-    const prepared = this.fileStorage.prepareFile(buffered, true);
+    const prepared = this.fileStorage.prepareFile(buffered);
     const displayName = this.normalizeDisplayName(metadata.displayName);
     const digest = createHash("sha256")
       .update(

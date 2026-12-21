@@ -173,6 +173,17 @@ async function readUpload(
     ) {
       throw HttpError.badRequest("Multipart boundary is required.");
     }
+    if (
+      error instanceof Error &&
+      ([
+        "Unexpected end of multipart data",
+        "Part terminated early due to unexpected end of multipart data",
+        "Preamble terminated early due to unexpected end of multipart data",
+      ].includes(error.message) ||
+        ("code" in error && error.code === "ERR_STREAM_PREMATURE_CLOSE"))
+    ) {
+      throw HttpError.badRequest("Multipart body ended unexpectedly.");
+    }
     if (strictField) {
       if (
         error instanceof fastify.multipartErrors.FieldsLimitError ||

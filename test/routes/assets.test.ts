@@ -201,6 +201,37 @@ describe("Asset Routes", () => {
       expect(await db.select().from(assetTable)).toHaveLength(0);
     });
 
+    it("rejects an unterminated file part after valid metadata without storing an asset", async () => {
+      await fs.mkdir(uploadDir, { recursive: true });
+      const before = await fs.readdir(uploadDir, { recursive: true });
+      const metadata = JSON.stringify([{ attachmentId: randomUUID() }]);
+      const payload = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="unterminated.png"\r\nContent-Type: image/png\r\n\r\n`,
+        ),
+        TINY_PNG,
+      ]);
+      for (const url of ["/assets/upload/temporary", "/assets/upload"]) {
+        const result = await app.inject({
+          method: "POST",
+          url,
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload,
+        });
+        expect(result.statusCode).toBe(400);
+        expect(result.json().message).toBe(
+          "Multipart body ended unexpectedly.",
+        );
+        expect(await db.select().from(assetTable)).toHaveLength(0);
+        expect(
+          (await fs.readdir(uploadDir, { recursive: true })).sort(),
+        ).toEqual(before.sort());
+      }
+    });
+
     it.each(["text/plain", "application/json"])(
       "rejects truncated %s metadata even when its retained prefix is valid JSON",
       async (contentType) => {
@@ -1398,6 +1429,64 @@ describe("Asset Routes", () => {
         payload,
       });
       expect(res.statusCode).toBe(403);
+    });
+
+    it("generates a short MIME-based storage name even when the client extension is oversized", async () => {
+      const boundary = "long-extension-boundary";
+      const oversized = `photo.${"x".repeat(220)}`;
+      const payload = buildMultipart(
+        [
+          {
+            fieldName: "files",
+            fileName: oversized,
+            content: TINY_PNG,
+            mimeType: "image/png",
+          },
+        ],
+        boundary,
+      );
+      const response = await app.inject({
+        method: "POST",
+        url: "/assets/upload",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+      expect(response.statusCode).toBe(201);
+      const [asset] = await db.select().from(assetTable);
+      expect(asset.retentionStatus).toBe("permanent");
+      expect(asset.storageKey).toMatch(/^\d{4}\/\d{2}\/[0-9a-f-]{36}\.png$/);
+      expect(Buffer.byteLength(path.basename(asset.storageKey))).toBe(40);
+      expect(response.json().assets[0].url).toBe(
+        `/uploads/${asset.storageKey}`,
+      );
+      expect(await fs.readFile(path.join(uploadDir, asset.storageKey))).toEqual(
+        TINY_PNG,
+      );
+      expect(await db.select().from(assetTable)).toHaveLength(1);
+      const invalid = await app.inject({
+        method: "POST",
+        url: "/assets/upload",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: buildMultipart(
+          [
+            {
+              fieldName: "files",
+              fileName: oversized,
+              content: Buffer.from("invalid PNG"),
+              mimeType: "image/png",
+            },
+          ],
+          boundary,
+        ),
+      });
+      expect(invalid.statusCode).toBe(400);
+      expect(await db.select().from(assetTable)).toEqual([asset]);
     });
 
     it.each(["file", "directory"])(
