@@ -279,12 +279,7 @@ export class FileStorageService {
     const uploadRoot = path.resolve(this.uploadDir);
     let directory = path.dirname(path.resolve(filePath));
     while (true) {
-      const handle = await fs.open(directory, "r");
-      try {
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
+      await this.syncDirectory(directory);
       if (directory === uploadRoot) break;
       directory = path.dirname(directory);
     }
@@ -303,6 +298,23 @@ export class FileStorageService {
       // 파일이 없어도 에러 무시 (idempotent)
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw error;
+      }
+    }
+    // Persist the unlink before callers finalize a deletion. If an earlier attempt
+    // already removed the file or directory, synchronize the nearest existing parent.
+    let directory = path.dirname(path.resolve(filePath));
+    while (true) {
+      try {
+        await this.syncDirectory(directory);
+        break;
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if (
+          (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+          parent === directory
+        )
+          throw error;
+        directory = parent;
       }
     }
   }
@@ -326,5 +338,14 @@ export class FileStorageService {
    */
   async ensureUploadDir(): Promise<void> {
     await fs.mkdir(this.uploadDir, { recursive: true });
+  }
+
+  private async syncDirectory(directory: string): Promise<void> {
+    const handle = await fs.open(directory, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
   }
 }

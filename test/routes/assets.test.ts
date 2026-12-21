@@ -388,6 +388,58 @@ describe("Asset Routes", () => {
       spy.mockRestore();
     });
 
+    it("retains deleting state when unlink synchronization fails and syncs already absent files on retry", async () => {
+      const id = randomUUID();
+      const response = await upload(id);
+      const asset = response.json().assets[0];
+      const [row] = await db
+        .select()
+        .from(assetTable)
+        .where(eq(assetTable.id, asset.id));
+      await db
+        .update(assetTable)
+        .set({ retentionStatus: "permanent", expiresAt: null })
+        .where(eq(assetTable.id, asset.id));
+      const open = fs.open;
+      const spy = vi.spyOn(fs, "open");
+      const failSync: typeof fs.open = async (...args) => {
+        const handle = await open(...args);
+        vi.spyOn(handle, "sync").mockRejectedValueOnce(
+          new Error("unlink sync failed"),
+        );
+        return handle;
+      };
+      spy.mockImplementationOnce(failSync).mockImplementationOnce(failSync);
+      try {
+        const deleted = await app.inject({
+          method: "DELETE",
+          url: `/assets/${asset.id}`,
+          headers: { cookie: authCookie },
+        });
+        expect(deleted.statusCode).toBe(204);
+        const [pending] = await db
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, asset.id));
+        expect(pending.retentionStatus).toBe("deleting");
+        await expect(
+          fs.stat(path.join(uploadDir, row.storageKey)),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+        expect((await upload(id)).json().code).toBe("ASSET_UPLOAD_EXPIRED");
+        const storage = new FileStorageService();
+        await expect(storage.deleteFile(row.storageKey)).rejects.toThrow(
+          "unlink sync failed",
+        );
+        // An already absent file is only considered removed after the parent sync succeeds.
+        await expect(
+          storage.deleteFile(row.storageKey),
+        ).resolves.toBeUndefined();
+        expect(spy).toHaveBeenCalledTimes(3);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it("batch-deletes permanent assets and retains failed attachment deletions for cleanup", async () => {
       const ids = [randomUUID(), randomUUID(), randomUUID()];
       const [first, failed, temporary] = await Promise.all(
