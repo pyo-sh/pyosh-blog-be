@@ -20,6 +20,7 @@ import {
 import { AssetService, type AssetUploadMetadata } from "./asset.service";
 import { HttpError } from "@src/errors/http-error";
 import { requireAdmin } from "@src/hooks/auth.hook";
+import { MAX_UPLOAD_FILES } from "@src/plugins/multipart";
 import { AdminService } from "@src/routes/auth/admin.service";
 import { FileStorageService } from "@src/services/file-storage.service";
 
@@ -152,7 +153,7 @@ export function createAssetRoute(
             "**폼 필드명**: `files`\n\n" +
             "**제한사항**:\n" +
             "- 최대 파일 크기: 10MB\n" +
-            "- 최대 동시 업로드: 5개\n" +
+            `- 요청당 최대 파일 수: ${MAX_UPLOAD_FILES}개\n` +
             "- 허용 MIME 타입: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/svg+xml`\n\n" +
             "**CSRF 토큰 필요**: `GET /auth/csrf-token`으로 토큰을 발급받아 " +
             "`x-csrf-token` 헤더에 포함해야 합니다.",
@@ -171,12 +172,21 @@ export function createAssetRoute(
         const bufferedFiles = [];
         const fields: MultipartFieldMap = new Map();
 
-        for await (const part of request.parts()) {
-          if (part.type === "file") {
-            bufferedFiles.push(await FileStorageService.bufferFile(part));
-          } else {
-            appendMultipartField(fields, part.fieldname, part.value);
+        try {
+          for await (const part of request.parts()) {
+            if (part.type === "file") {
+              bufferedFiles.push(await FileStorageService.bufferFile(part));
+            } else {
+              appendMultipartField(fields, part.fieldname, part.value);
+            }
           }
+        } catch (error) {
+          if (error instanceof fastify.multipartErrors.FilesLimitError) {
+            throw HttpError.payloadTooLarge(
+              `파일 수가 제한을 초과했습니다. 최대 ${MAX_UPLOAD_FILES}개`,
+            );
+          }
+          throw error;
         }
 
         if (bufferedFiles.length === 0) {
