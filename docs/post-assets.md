@@ -13,6 +13,9 @@ The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
   Trusted-host scheme-relative URLs are also validated as internal images.
   Raw URLs that only become an uploads path after browser dot-segment, escape or
   whitespace normalization are rejected instead of being treated as external.
+  Document-relative images such as `../uploads/key` and `uploads/key` are rejected
+  when they can resolve into a trusted namespace on the public post or editor
+  pages; clients must use canonical `/uploads/key` or an explicitly trusted base.
 - Set `ASSET_PUBLIC_BASES` to a comma-separated list of **actual public API
   origins or proxy bases**, for example `https://api.example.com,https://example.com/api`.
   These accept `https://api.example.com/uploads/key`,
@@ -97,6 +100,11 @@ migrations, backfill and a full verification pass before starting the listener.
 A failure exits the entrypoint without admitting write traffic. Stop every other
 writer/replica too if deploying outside this single-service topology; do not
 perform a rolling deployment across the final backfill boundary.
+Compose checks the local `/health` endpoint and deploy uses `up --wait` with a
+bounded `DEPLOY_WAIT_TIMEOUT` (default 600 seconds). Image pruning and the success
+message happen only after readiness. Failed or repeatedly restarting bootstrap
+containers make deployment exit unsuccessfully; inspect their logs and fix the
+backfill/configuration while keeping old writers stopped before retrying.
 
 `node build/src/scripts/backfill-post-assets.js` repairs and verifies;
 `--verify-only` checks without changing relationship rows and exits unsuccessfully

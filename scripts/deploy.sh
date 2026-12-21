@@ -42,7 +42,7 @@ echo "[Deploy] Building and starting containers..."
 # migration/backfill. The new entrypoint verifies relations before listening.
 docker compose build blog
 docker compose stop blog
-docker compose up -d --no-build
+docker compose up -d --no-build --wait --wait-timeout "${DEPLOY_WAIT_TIMEOUT:-600}"
 
 # 5. 이전 이미지 정리
 echo "[Deploy] Cleaning up dangling images..."

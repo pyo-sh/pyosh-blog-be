@@ -7,6 +7,20 @@ services:
     container_name: blog_container
     restart: unless-stopped
     init: true
+    healthcheck:
+      # The listener starts only after migration, backfill and verification.
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          const req = require('node:http').get({host: '127.0.0.1', port: Number(process.env.SERVER_PORT || 5500), path: '/health'}, res => {res.resume(); process.exit(res.statusCode === 200 ? 0 : 1);});
+          req.on('error', () => process.exit(1));
+          req.setTimeout(2000, () => {req.destroy(); process.exit(1);});
+      interval: 5s
+      timeout: 3s
+      start_period: 5s
+      retries: 120
     env_file:
       - .env
     volumes:

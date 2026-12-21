@@ -271,6 +271,11 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
       "/other/../uploads",
       "/other/%2e%2e/uploads",
       "/api/other/../uploads",
+      "../uploads",
+      "../../uploads",
+      "./uploads",
+      "uploads",
+      "../api/uploads",
     ]) {
       const result = await create({
         contentMd: `![](${prefix}/${a.storageKey})`,

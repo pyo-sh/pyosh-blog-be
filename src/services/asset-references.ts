@@ -104,8 +104,13 @@ export function resolveAssetDestination(
   const absolute = /^https?:/i.test(url);
   if (absolute && !/^https?:\/\//i.test(url)) return { kind: "invalid" };
   const rootRelative = url.startsWith("/") && !schemeRelative;
-  if (!absolute && !rootRelative && !schemeRelative)
-    return { kind: "external" };
+  const documentRelative =
+    !absolute &&
+    !rootRelative &&
+    !schemeRelative &&
+    !/^[a-z][a-z0-9+.-]*:/i.test(url);
+  const relative = rootRelative || documentRelative;
+  if (!absolute && !relative && !schemeRelative) return { kind: "external" };
   let parsed: URL;
   try {
     parsed = new URL(url, relativeOrigin);
@@ -114,16 +119,15 @@ export function resolveAssetDestination(
       ? { kind: "invalid" }
       : { kind: "external" };
   }
-  if (rootRelative && parsed.origin !== relativeOrigin)
-    return { kind: "external" };
+  if (relative && parsed.origin !== relativeOrigin) return { kind: "external" };
   const bases = publicBases.map((base) => new URL(base));
   const basePaths = [
     ...new Set([
-      ...(rootRelative ? [""] : []),
+      ...(relative ? [""] : []),
       ...bases
         .filter(
           (base) =>
-            rootRelative ||
+            relative ||
             (schemeRelative
               ? base.host === parsed.host
               : base.origin === parsed.origin),
@@ -140,7 +144,7 @@ export function resolveAssetDestination(
   };
   // Keep the raw path for validation, but inspect browser-normalized and decoded
   // paths too: dot segments or encoded prefixes must never escape validation.
-  const rawPath = rootRelative
+  const rawPath = relative
     ? url
     : schemeRelative
       ? url.replace(/^\/\/[^/?#]*/, "")
