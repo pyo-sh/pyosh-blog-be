@@ -27,6 +27,10 @@ import {
   truncateAll,
 } from "@test/helpers/seed";
 
+vi.mock("fs/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof fs>()),
+}));
+
 /** 1x1 PNG (base64) */
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -384,6 +388,52 @@ describe("Asset Routes", () => {
       spy.mockRestore();
     });
 
+    it("batch-deletes permanent assets and retains failed attachment deletions for cleanup", async () => {
+      const ids = [randomUUID(), randomUUID(), randomUUID()];
+      const [first, failed, temporary] = await Promise.all(
+        ids.map(async (id) => (await upload(id)).json().assets[0]),
+      );
+      const legacy = await seedAsset();
+      for (const asset of [first, failed]) {
+        await db
+          .update(assetTable)
+          .set({ retentionStatus: "permanent", expiresAt: null })
+          .where(eq(assetTable.id, asset.id));
+      }
+      const remove = FileStorageService.prototype.deleteFile;
+      const spy = vi
+        .spyOn(FileStorageService.prototype, "deleteFile")
+        .mockImplementation(async function (this: FileStorageService, key) {
+          if (failed.url === `/uploads/${key}`)
+            throw new Error("delete failed");
+          await remove.call(this, key);
+        });
+      try {
+        const result = await app.inject({
+          method: "DELETE",
+          url: "/assets/bulk",
+          headers: { cookie: authCookie },
+          payload: { ids: [first.id, failed.id, temporary.id, legacy.id] },
+        });
+        expect(result.statusCode).toBe(204);
+        const rows = await db.select().from(assetTable);
+        expect(rows.find((row) => row.id === first.id)?.retentionStatus).toBe(
+          "deleted",
+        );
+        expect(rows.find((row) => row.id === failed.id)?.retentionStatus).toBe(
+          "deleting",
+        );
+        expect(
+          rows.find((row) => row.id === temporary.id)?.retentionStatus,
+        ).toBe("temporary");
+        expect(rows.find((row) => row.id === legacy.id)).toBeUndefined();
+        expect((await upload(ids[0])).json().code).toBe("ASSET_UPLOAD_EXPIRED");
+        expect((await upload(ids[1])).json().code).toBe("ASSET_UPLOAD_EXPIRED");
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
     it("deduplicates simultaneous first requests", async () => {
       const id = randomUUID();
       const responses = await Promise.all([upload(id), upload(id)]);
@@ -503,6 +553,40 @@ describe("Asset Routes", () => {
           expiresAt: completed.expiresAt!.toISOString(),
         });
         expect(await db.select().from(assetTable)).toHaveLength(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("requires successful filesystem sync even if a previous retry wrote all bytes", async () => {
+      const id = randomUUID();
+      const open = fs.open;
+      const spy = vi.spyOn(fs, "open");
+      const failSync: typeof fs.open = async (...args) => {
+        const handle = await open(...args);
+        vi.spyOn(handle, "sync").mockRejectedValueOnce(
+          new Error("sync failed"),
+        );
+        return handle;
+      };
+      spy.mockImplementationOnce(failSync).mockImplementationOnce(failSync);
+      try {
+        expect((await upload(id)).statusCode).toBe(500);
+        const [reserved] = await db.select().from(assetTable);
+        expect(reserved.retentionStatus).toBe("reserved");
+        expect(
+          await fs.readFile(path.join(uploadDir, reserved.storageKey)),
+        ).toEqual(TINY_PNG);
+        expect((await upload(id)).statusCode).toBe(500);
+        const [stillReserved] = await db.select().from(assetTable);
+        expect(stillReserved.retentionStatus).toBe("reserved");
+        expect(stillReserved.expiresAt).toBeNull();
+        const recovered = await upload(id);
+        expect(recovered.statusCode).toBe(201);
+        expect(recovered.json().assets[0]).toMatchObject({
+          id: reserved.id,
+          retentionStatus: "temporary",
+        });
       } finally {
         spy.mockRestore();
       }

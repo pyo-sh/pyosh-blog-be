@@ -38,7 +38,29 @@ describe("Asset retention migration", () => {
       await connection.query(
         `DELETE FROM \`${table}\` WHERE storage_provider = 'remote'`,
       );
+      const aliases = [
+        "2026//01/old.png",
+        "2026/./01/old.png",
+        "2026/02/../01/old.png",
+        "/2026/01/old.png",
+        "2026/01/old.png/",
+        "2026\\01\\old.png",
+      ];
+      for (const alias of aliases) {
+        await connection.query(insert, ["local", alias]);
+        await expect(connection.query(migration)).rejects.toMatchObject({
+          code: "ER_CHECK_CONSTRAINT_VIOLATED",
+        });
+        await connection.query(
+          `DELETE FROM \`${table}\` WHERE storage_key = ?`,
+          [alias],
+        );
+      }
       await connection.query(migration);
+      for (const alias of aliases)
+        await expect(
+          connection.query(insert, ["local", alias]),
+        ).rejects.toMatchObject({ code: "ER_CHECK_CONSTRAINT_VIOLATED" });
       await connection.query(insert, ["local", "2026/01/legacy-new.png"]);
       const [rows] = await connection.query<RowDataPacket[]>(
         `SELECT * FROM \`${table}\` ORDER BY id`,

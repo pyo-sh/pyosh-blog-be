@@ -67,7 +67,11 @@ export const assetTable = mysqlTable(
   (table) => ({
     localStorageCheck: check(
       "asset_local_storage_check",
-      sql`${table.storageProvider} = 'local' AND LENGTH(${table.storageKey}) > 0 AND LOCATE(CHAR(92), ${table.storageKey}) = 0`,
+      sql`${table.storageProvider} = 'local' AND LENGTH(${table.storageKey}) > 0 AND LOCATE(CHAR(92), ${table.storageKey}) = 0
+        AND LEFT(${table.storageKey}, 1) <> '/' AND RIGHT(${table.storageKey}, 1) <> '/'
+        AND LOCATE('//', ${table.storageKey}) = 0
+        AND LOCATE('/./', CONCAT('/', ${table.storageKey}, '/')) = 0
+        AND LOCATE('..', ${table.storageKey}) = 0`,
     ),
     storageKeyIdx: uniqueIndex("asset_storage_key_idx").on(table.storageKey),
     attachmentIdx: uniqueIndex("asset_attachment_idx").on(

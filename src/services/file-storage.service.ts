@@ -247,15 +247,16 @@ export class FileStorageService {
   async writePreparedFile(storageKey: string, buffer: Buffer): Promise<void> {
     const filePath = this.getFilePath(storageKey);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
+    let matches = false;
     try {
       const existing = await fs.readFile(filePath);
-      if (existing.equals(buffer)) return;
+      matches = existing.equals(buffer);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const file = await fs.open(filePath, "w");
+    const file = await fs.open(filePath, matches ? "r+" : "w");
     try {
-      await file.writeFile(buffer);
+      if (!matches) await file.writeFile(buffer);
       await file.sync();
     } finally {
       await file.close();

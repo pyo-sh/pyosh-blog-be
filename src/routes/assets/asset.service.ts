@@ -327,39 +327,53 @@ export class AssetService {
           ),
         )
         .for("update");
-      for (const asset of assets) {
-        if (asset.attachmentId) {
-          await tx
-            .update(assetTable)
-            .set({ retentionStatus: "deleting", expiresAt: null })
-            .where(eq(assetTable.id, asset.id));
-        } else {
-          await tx.delete(assetTable).where(eq(assetTable.id, asset.id));
-        }
+      const attachmentIds = assets
+        .filter((asset) => asset.attachmentId !== null)
+        .map((asset) => asset.id);
+      const legacyIds = assets
+        .filter((asset) => asset.attachmentId === null)
+        .map((asset) => asset.id);
+      if (attachmentIds.length) {
+        await tx
+          .update(assetTable)
+          .set({ retentionStatus: "deleting", expiresAt: null })
+          .where(inArray(assetTable.id, attachmentIds));
+      }
+      if (legacyIds.length) {
+        await tx.delete(assetTable).where(inArray(assetTable.id, legacyIds));
       }
 
       return assets;
     });
-    await Promise.all(
+    const removed = await Promise.all(
       assets.map(async (asset) => {
         try {
           await this.fileStorage.deleteFile(asset.storageKey);
-          if (asset.attachmentId) {
-            await this.db
-              .update(assetTable)
-              .set({ retentionStatus: "deleted" })
-              .where(
-                and(
-                  eq(assetTable.id, asset.id),
-                  eq(assetTable.retentionStatus, "deleting"),
-                ),
-              );
-          }
+
+          return asset.attachmentId !== null ? asset.id : null;
         } catch (error) {
           console.error(`Failed to delete file: ${asset.storageKey}`, error);
+
+          return null;
         }
       }),
     );
+    const deletedIds = removed.filter((id) => id !== null);
+    if (deletedIds.length) {
+      try {
+        await this.db
+          .update(assetTable)
+          .set({ retentionStatus: "deleted" })
+          .where(
+            and(
+              inArray(assetTable.id, deletedIds),
+              eq(assetTable.retentionStatus, "deleting"),
+            ),
+          );
+      } catch (error) {
+        console.error("Failed to finalize attachment deletion", error);
+      }
+    }
   }
 
   /**
