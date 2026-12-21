@@ -12,6 +12,8 @@ import {
   vi,
 } from "vitest";
 import { getUploadDir } from "@src/shared/uploads";
+import { AssetService } from "@src/routes/assets/asset.service";
+import { FileStorageService } from "@src/services/file-storage.service";
 import { createTestApp, cleanup, injectAuth } from "@test/helpers/app";
 import {
   seedAdmin,
@@ -366,6 +368,84 @@ describe("Asset Routes", () => {
       expect(asset.height).toBe(1);
       expect(asset.displayName).toBeNull();
       expect(asset.category).toMatchObject({ key: "default", name: "기본" });
+    });
+
+    it("PNG 5개 업로드 → 201 + assets 5개", async () => {
+      const boundary = "testboundary";
+      const payload = buildMultipart(
+        Array.from({ length: 5 }, (_, index) => ({
+          fieldName: "files",
+          fileName: `image-${index}.png`,
+          content: TINY_PNG,
+          mimeType: "image/png",
+        })),
+        boundary,
+      );
+      const res = await app.inject({
+        method: "POST",
+        url: "/assets/upload",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+
+      expect(res.statusCode).toBe(201);
+      expect(res.json().assets).toHaveLength(5);
+    });
+
+    it("PNG 6개 업로드 → 413 + 최대 5개 안내 및 저장 없음", async () => {
+      const boundary = "testboundary";
+      const payload = buildMultipart(
+        Array.from({ length: 6 }, (_, index) => ({
+          fieldName: "files",
+          fileName: `image-${index}.png`,
+          content: TINY_PNG,
+          mimeType: "image/png",
+        })),
+        boundary,
+      );
+      const uploadDir = getUploadDir();
+      await fs.mkdir(uploadDir, { recursive: true });
+      const filesBefore = await fs.readdir(uploadDir, { recursive: true });
+      const uploadSpy = vi.spyOn(AssetService.prototype, "uploadAssets");
+      const saveSpy = vi.spyOn(FileStorageService.prototype, "saveFile");
+
+      try {
+        const res = await app.inject({
+          method: "POST",
+          url: "/assets/upload",
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload,
+        });
+
+        expect(res.statusCode).toBe(413);
+        expect(res.json()).toEqual({
+          statusCode: 413,
+          error: "HttpError",
+          message: "파일 수가 제한을 초과했습니다. 최대 5개",
+        });
+        expect(uploadSpy).not.toHaveBeenCalled();
+        expect(saveSpy).not.toHaveBeenCalled();
+
+        const listRes = await app.inject({
+          method: "GET",
+          url: "/assets",
+          headers: { cookie: authCookie },
+        });
+        expect(listRes.statusCode).toBe(200);
+        expect(listRes.json().meta.total).toBe(0);
+        expect(await fs.readdir(uploadDir, { recursive: true })).toEqual(
+          filesBefore,
+        );
+      } finally {
+        uploadSpy.mockRestore();
+        saveSpy.mockRestore();
+      }
     });
 
     it("파일별 displayName/categoryId 메타데이터를 저장한다", async () => {
@@ -730,6 +810,11 @@ describe("Asset Routes", () => {
         payload,
       });
       expect(res.statusCode).toBe(413);
+      expect(res.json()).toEqual({
+        statusCode: 413,
+        error: "HttpError",
+        message: "파일 크기가 제한을 초과했습니다. 최대 10MB",
+      });
     });
   });
 
