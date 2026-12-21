@@ -16,15 +16,16 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ \
     && rm -rf /var/lib/apt/lists/*
 
-# pnpm 9 설치 (pnpm-lock.yaml lockfileVersion: 9.0 호환)
-RUN npm install -g pnpm@9
+# CI와 같은 pnpm 버전으로 dependency patch hash를 검증
+RUN npm install -g pnpm@10.33.0
 
 WORKDIR /app
 
 # ----- Layer cache 최적화 -----
-# package.json + lockfile만 먼저 복사하면, 의존성이 안 바뀐 경우
+# 의존성 manifest와 패치를 먼저 복사하면, 의존성이 안 바뀐 경우
 # 아래 pnpm install layer가 캐시에서 재사용됨 (소스만 바뀐 배포는 매우 빠름)
 COPY package.json pnpm-lock.yaml ./
+COPY patches ./patches
 
 # BuildKit cache mount: pnpm store를 영구 캐시 디렉토리에 둠
 # layer cache가 invalidate되더라도 패키지 다운로드는 재사용
