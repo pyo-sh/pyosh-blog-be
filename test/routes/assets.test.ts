@@ -601,12 +601,31 @@ describe("Asset Routes", () => {
       }
     });
 
-    it("batch-deletes permanent assets and retains failed attachment deletions for cleanup", async () => {
+    it("batch-deletes permanent assets and retains all failed deletions for cleanup", async () => {
       const ids = [randomUUID(), randomUUID(), randomUUID()];
       const [first, failed, temporary] = await Promise.all(
         ids.map(async (id) => (await upload(id)).json().assets[0]),
       );
       const legacy = await seedAsset();
+      const permanentUpload = await app.inject({
+        method: "POST",
+        url: "/assets/upload",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: buildMultipart(
+          [0, 1].map((index) => ({
+            fieldName: "files",
+            fileName: `ordinary-${index}.png`,
+            content: TINY_PNG,
+            mimeType: "image/png",
+          })),
+          boundary,
+        ),
+      });
+      expect(permanentUpload.statusCode).toBe(201);
+      const [ordinary, failedOrdinary] = permanentUpload.json().assets;
       for (const asset of [first, failed]) {
         await db
           .update(assetTable)
@@ -617,7 +636,7 @@ describe("Asset Routes", () => {
       const spy = vi
         .spyOn(FileStorageService.prototype, "deleteFile")
         .mockImplementation(async function (this: FileStorageService, key) {
-          if (failed.url === `/uploads/${key}`)
+          if ([failed.url, failedOrdinary.url].includes(`/uploads/${key}`))
             throw new Error("delete failed");
           await remove.call(this, key);
         });
@@ -626,7 +645,16 @@ describe("Asset Routes", () => {
           method: "DELETE",
           url: "/assets/bulk",
           headers: { cookie: authCookie },
-          payload: { ids: [first.id, failed.id, temporary.id, legacy.id] },
+          payload: {
+            ids: [
+              first.id,
+              failed.id,
+              temporary.id,
+              legacy.id,
+              ordinary.id,
+              failedOrdinary.id,
+            ],
+          },
         });
         expect(result.statusCode).toBe(204);
         const rows = await db.select().from(assetTable);
@@ -640,6 +668,33 @@ describe("Asset Routes", () => {
           rows.find((row) => row.id === temporary.id)?.retentionStatus,
         ).toBe("temporary");
         expect(rows.find((row) => row.id === legacy.id)).toBeUndefined();
+        expect(rows.find((row) => row.id === ordinary.id)).toBeUndefined();
+        const pendingOrdinary = rows.find(
+          (row) => row.id === failedOrdinary.id,
+        );
+        expect(pendingOrdinary).toMatchObject({
+          retentionStatus: "deleting",
+          attachmentId: null,
+        });
+        expect(`/uploads/${pendingOrdinary!.storageKey}`).toBe(
+          failedOrdinary.url,
+        );
+        expect(
+          (await app.inject({ method: "GET", url: failedOrdinary.url }))
+            .rawPayload,
+        ).toEqual(TINY_PNG);
+        expect(
+          (
+            await app.inject({
+              method: "GET",
+              url: `/assets/${failedOrdinary.id}`,
+              headers: { cookie: authCookie },
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (await app.inject({ method: "GET", url: ordinary.url })).statusCode,
+        ).toBe(404);
         expect((await upload(ids[0])).json().code).toBe("ASSET_UPLOAD_EXPIRED");
         expect((await upload(ids[1])).json().code).toBe("ASSET_UPLOAD_EXPIRED");
       } finally {
@@ -1443,6 +1498,135 @@ describe("Asset Routes", () => {
       } finally {
         writeSpy.mockRestore();
         updateSpy.mockRestore();
+      }
+    });
+
+    it("retains the storage key when compensation for a partially failed permanent batch cannot remove its file", async () => {
+      let deletingAsset: typeof assetTable.$inferSelect | undefined;
+      const spy = vi
+        .spyOn(FileStorageService.prototype, "deleteFile")
+        .mockImplementationOnce(async (key) => {
+          [deletingAsset] = await db
+            .select()
+            .from(assetTable)
+            .where(eq(assetTable.storageKey, key));
+          throw Object.assign(new Error("file removal failed"), {
+            code: "EACCES",
+          });
+        });
+      try {
+        const boundary = "permanent-batch-cleanup-boundary";
+        const response = await app.inject({
+          method: "POST",
+          url: "/assets/upload",
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload: buildMultipart(
+            [
+              {
+                fieldName: "files",
+                fileName: "valid.png",
+                content: TINY_PNG,
+                mimeType: "image/png",
+              },
+              {
+                fieldName: "files",
+                fileName: "invalid.png",
+                content: Buffer.from("invalid PNG"),
+                mimeType: "image/png",
+              },
+            ],
+            boundary,
+          ),
+        });
+        expect(response.statusCode).toBe(400);
+        expect(deletingAsset).toMatchObject({
+          retentionStatus: "deleting",
+          attachmentId: null,
+        });
+        expect(await db.select().from(assetTable)).toEqual([deletingAsset]);
+        expect(
+          await fs.readFile(path.join(uploadDir, deletingAsset!.storageKey)),
+        ).toEqual(TINY_PNG);
+        const list = await app.inject({
+          method: "GET",
+          url: "/assets",
+          headers: { cookie: authCookie },
+        });
+        expect(list.json().meta.total).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("retains a directly uploaded permanent asset when single deletion cannot confirm directory sync", async () => {
+      const boundary = "permanent-delete-boundary";
+      const uploadResponse = await app.inject({
+        method: "POST",
+        url: "/assets/upload",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload: buildMultipart(
+          [
+            {
+              fieldName: "files",
+              fileName: "direct.png",
+              content: TINY_PNG,
+              mimeType: "image/png",
+            },
+          ],
+          boundary,
+        ),
+      });
+      expect(uploadResponse.statusCode).toBe(201);
+      const asset = uploadResponse.json().assets[0];
+      const open = fs.open;
+      const spy = vi
+        .spyOn(fs, "open")
+        .mockImplementationOnce(async (...args) => {
+          const handle = await open(...args);
+          vi.spyOn(handle, "sync").mockRejectedValueOnce(
+            new Error("unlink sync failed"),
+          );
+          return handle;
+        });
+      try {
+        const response = await app.inject({
+          method: "DELETE",
+          url: `/assets/${asset.id}`,
+          headers: { cookie: authCookie },
+        });
+        expect(response.statusCode).toBe(204);
+        const [pending] = await db
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, asset.id));
+        expect(pending).toMatchObject({
+          retentionStatus: "deleting",
+          attachmentId: null,
+        });
+        expect(asset.url).toBe(`/uploads/${pending.storageKey}`);
+        await expect(
+          fs.stat(path.join(uploadDir, pending.storageKey)),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+        expect(
+          (
+            await app.inject({
+              method: "GET",
+              url: "/assets",
+              headers: { cookie: authCookie },
+            })
+          ).json().meta.total,
+        ).toBe(0);
+        await expect(
+          new FileStorageService().deleteFile(pending.storageKey),
+        ).resolves.toBeUndefined();
+      } finally {
+        spy.mockRestore();
       }
     });
 
