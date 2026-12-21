@@ -10,4 +10,5 @@ The dependency is pinned so an upgrade cannot silently drop this protection.
 
 When upgrading multipart, rerun the streamed closing-boundary cases in
 `test/routes/assets.test.ts` and remove the patch only when the upstream iterator
-propagates malformed-body errors. Docker copies patches before installing and uses pnpm 10.33.0, matching CI.
+propagates malformed-body errors. The production Dockerfile copies patches before installing. Both it and the
+Docker tooling entrypoint use pnpm 10.33.0, matching CI.
