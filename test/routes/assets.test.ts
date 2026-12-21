@@ -971,6 +971,65 @@ describe("Asset Routes", () => {
       expect(res.statusCode).toBe(403);
     });
 
+    it.each(["file", "directory"])(
+      "cleans up permanent upload on %s synchronization failure",
+      async (kind) => {
+        await fs.mkdir(uploadDir, { recursive: true });
+        const filesBefore = (
+          await fs.readdir(uploadDir, { recursive: true, withFileTypes: true })
+        )
+          .filter((entry) => entry.isFile())
+          .map((entry) => entry.name)
+          .sort();
+        const open = fs.open;
+        const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+          const handle = await open(...args);
+          if ((args[1] === "r") === (kind === "directory")) {
+            vi.spyOn(handle, "sync").mockRejectedValueOnce(
+              new Error("permanent sync failed"),
+            );
+          }
+          return handle;
+        });
+        try {
+          const boundary = "permanent-sync-boundary";
+          const response = await app.inject({
+            method: "POST",
+            url: "/assets/upload",
+            headers: {
+              cookie: authCookie,
+              "content-type": `multipart/form-data; boundary=${boundary}`,
+            },
+            payload: buildMultipart(
+              [
+                {
+                  fieldName: "files",
+                  fileName: "test.png",
+                  content: TINY_PNG,
+                  mimeType: "image/png",
+                },
+              ],
+              boundary,
+            ),
+          });
+          expect(response.statusCode).toBe(500);
+          expect(await db.select().from(assetTable)).toHaveLength(0);
+          const filesAfter = (
+            await fs.readdir(uploadDir, {
+              recursive: true,
+              withFileTypes: true,
+            })
+          )
+            .filter((entry) => entry.isFile())
+            .map((entry) => entry.name)
+            .sort();
+          expect(filesAfter).toEqual(filesBefore);
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+
     it("PNG 업로드 → 201 + width/height 추출", async () => {
       const boundary = "testboundary";
       const payload = buildMultipart(

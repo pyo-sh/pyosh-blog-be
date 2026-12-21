@@ -173,7 +173,20 @@ export class FileStorageService {
    */
   async saveFile(buffered: BufferedFile): Promise<SaveFileResult> {
     const prepared = this.prepareFile(buffered);
-    await this.writePreparedFile(prepared.storageKey, buffered.buffer);
+    try {
+      await this.writePreparedFile(prepared.storageKey, buffered.buffer);
+    } catch (error) {
+      // Permanent uploads do not have a durable reservation to recover the file.
+      try {
+        await this.deleteFile(prepared.storageKey);
+      } catch (cleanupError) {
+        console.error(
+          `Failed to clean up file after write failure: ${prepared.storageKey}`,
+          cleanupError,
+        );
+      }
+      throw error;
+    }
 
     return prepared;
   }
