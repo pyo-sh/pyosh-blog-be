@@ -19,6 +19,7 @@ async function staticPlugin(fastify: FastifyInstance) {
     root: uploadDir,
     prefix: UPLOADS_URL_PREFIX,
     decorateReply: false,
+    dotfiles: "ignore", // Upload staging files are private until atomically published.
     maxAge: 30 * 24 * 60 * 60 * 1000, // 30일 (밀리초)
     immutable: true,
     setHeaders(res) {

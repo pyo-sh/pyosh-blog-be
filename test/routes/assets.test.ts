@@ -1,7 +1,7 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import { tmpdir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@src/db/client";
 import { assetTable } from "@src/db/schema";
@@ -62,13 +62,13 @@ function buildMultipart(
     mimeType: string;
   }>,
   boundary: string,
-  fields: Array<{ name: string; value: string }> = [],
+  fields: Array<{ name: string; value: string; contentType?: string }> = [],
 ): Buffer {
   const parts: Buffer[] = [];
   for (const field of fields) {
     parts.push(
       Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="${field.name}"\r\n\r\n${field.value}\r\n`,
+        `--${boundary}\r\nContent-Disposition: form-data; name="${field.name}"\r\n${field.contentType ? `Content-Type: ${field.contentType}\r\n` : ""}\r\n${field.value}\r\n`,
       ),
     );
   }
@@ -186,6 +186,41 @@ describe("Asset Routes", () => {
         (await upload(id, { content: Buffer.alloc(10 * 1024 * 1024 + 1) }))
           .statusCode,
       ).toBe(413);
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+    });
+
+    it("rejects duplicate metadata even when Fastify parses one part as JSON", async () => {
+      const id = randomUUID();
+      const metadata = JSON.stringify([{ attachmentId: id }]);
+      const payload = buildMultipart(
+        [
+          {
+            fieldName: "files",
+            fileName: "editor.png",
+            content: TINY_PNG,
+            mimeType: "image/png",
+          },
+        ],
+        boundary,
+        [
+          { name: "metadata", value: metadata },
+          {
+            name: "metadata",
+            value: metadata,
+            contentType: "application/json",
+          },
+        ],
+      );
+      const result = await app.inject({
+        method: "POST",
+        url: "/assets/upload/temporary",
+        headers: {
+          cookie: authCookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+      expect(result.statusCode).toBe(400);
       expect(await db.select().from(assetTable)).toHaveLength(0);
     });
 
@@ -689,7 +724,7 @@ describe("Asset Routes", () => {
       }
     });
 
-    it("requires successful filesystem sync even if a previous retry wrote all bytes", async () => {
+    it("never publishes unsynchronized staging files, including on retry", async () => {
       const id = randomUUID();
       const open = fs.open;
       const spy = vi.spyOn(fs, "open");
@@ -705,9 +740,9 @@ describe("Asset Routes", () => {
         expect((await upload(id)).statusCode).toBe(500);
         const [reserved] = await db.select().from(assetTable);
         expect(reserved.retentionStatus).toBe("reserved");
-        expect(
-          await fs.readFile(path.join(uploadDir, reserved.storageKey)),
-        ).toEqual(TINY_PNG);
+        await expect(
+          fs.stat(path.join(uploadDir, reserved.storageKey)),
+        ).rejects.toMatchObject({ code: "ENOENT" });
         expect((await upload(id)).statusCode).toBe(500);
         const [stillReserved] = await db.select().from(assetTable);
         expect(stillReserved.retentionStatus).toBe("reserved");
@@ -720,6 +755,90 @@ describe("Asset Routes", () => {
         });
       } finally {
         spy.mockRestore();
+      }
+    });
+
+    it("a stale writer cannot truncate an attachment completed by a retry", async () => {
+      const id = randomUUID();
+      const writeSpy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockRejectedValueOnce(new Error("connection lost before writing"));
+      try {
+        expect((await upload(id)).statusCode).toBe(500);
+      } finally {
+        writeSpy.mockRestore();
+      }
+      const [reserved] = await db.select().from(assetTable);
+      const filePath = path.join(uploadDir, reserved.storageKey);
+      const dir = path.dirname(filePath);
+      await fs.mkdir(dir, { recursive: true });
+      const prefix = `.${createHash("sha256").update(reserved.storageKey).digest("hex")}.`;
+      const abandoned = path.join(dir, `${prefix}${randomUUID()}.upload`);
+      await fs.writeFile(abandoned, TINY_PNG.subarray(0, 7));
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: `/uploads/${path.relative(uploadDir, abandoned)}`,
+          })
+        ).statusCode,
+      ).toBe(404);
+      let observed!: () => void;
+      let resume!: () => void;
+      const observedMissing = new Promise<void>((resolve) => {
+        observed = resolve;
+      });
+      const resumeWriting = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      const readSpy = vi
+        .spyOn(fs, "readFile")
+        .mockImplementationOnce(async () => {
+          observed();
+          await resumeWriting;
+          throw Object.assign(
+            new Error("observed missing file before lock loss"),
+            { code: "ENOENT" },
+          );
+        });
+      // This writer represents I/O still running after its database connection and row lock are gone.
+      const stale = new FileStorageService()
+        .writePreparedFile(reserved.storageKey, TINY_PNG)
+        .catch((error) => error);
+      const open = fs.open;
+      const openSpy = vi.spyOn(fs, "open");
+      try {
+        await observedMissing;
+        await expect(fs.stat(abandoned)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+        const retry = await upload(id);
+        expect(retry.statusCode).toBe(201);
+        openSpy.mockImplementationOnce(async (...args) => {
+          const handle = await open(...args);
+          const writeFile = handle.writeFile.bind(handle);
+          vi.spyOn(handle, "writeFile").mockImplementationOnce(async () => {
+            await writeFile(TINY_PNG.subarray(0, 4));
+            const stagedUrl = `/uploads/${path.relative(uploadDir, String(args[0]))}`;
+            expect(
+              (await app.inject({ method: "GET", url: stagedUrl })).statusCode,
+            ).toBe(404);
+            throw new Error("stale writer failed");
+          });
+          return handle;
+        });
+        resume();
+        expect(await stale).toMatchObject({ message: "stale writer failed" });
+        expect(await fs.readFile(filePath)).toEqual(TINY_PNG);
+        expect(
+          (await fs.readdir(dir)).filter((name) => name.startsWith(prefix)),
+        ).toEqual([]);
+        expect((await upload(id)).json()).toEqual(retry.json());
+      } finally {
+        resume();
+        await stale;
+        readSpy.mockRestore();
+        openSpy.mockRestore();
       }
     });
 

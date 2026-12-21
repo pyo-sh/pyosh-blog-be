@@ -138,12 +138,18 @@ async function readUpload(
   const bufferedFiles = [];
   const fields: MultipartFieldMap = new Map();
   let invalidField = false;
+  let metadataParts = 0;
+  let invalidMetadata = false;
   try {
     for await (const part of request.parts({ limits: { files: maxFiles } })) {
       if (part.type === "file") {
         invalidField ||= strictField && part.fieldname !== "files";
         bufferedFiles.push(await FileStorageService.bufferFile(part));
       } else {
+        if (strictField && part.fieldname === "metadata") {
+          metadataParts++;
+          invalidMetadata ||= typeof part.value !== "string";
+        }
         appendMultipartField(fields, part.fieldname, part.value);
       }
     }
@@ -157,6 +163,9 @@ async function readUpload(
   }
   if (!bufferedFiles.length || invalidField)
     throw HttpError.badRequest("No valid file to upload.");
+  if (strictField && (metadataParts !== 1 || invalidMetadata)) {
+    throw HttpError.badRequest("Exactly one text metadata part is required.");
+  }
 
   return { bufferedFiles, fields };
 }

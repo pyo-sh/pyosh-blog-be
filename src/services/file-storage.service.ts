@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { imageSize } from "image-size";
@@ -260,6 +260,7 @@ export class FileStorageService {
   async writePreparedFile(storageKey: string, buffer: Buffer): Promise<void> {
     const filePath = this.getFilePath(storageKey);
     await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await this.deleteStagedFiles(storageKey);
     let matches = false;
     try {
       const existing = await fs.readFile(filePath);
@@ -267,12 +268,40 @@ export class FileStorageService {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    const file = await fs.open(filePath, matches ? "r+" : "w");
-    try {
-      if (!matches) await file.writeFile(buffer);
-      await file.sync();
-    } finally {
-      await file.close();
+    if (matches) {
+      const file = await fs.open(filePath, "r+");
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    } else {
+      // A writer whose database connection has been lost cannot truncate a completed file.
+      // Only publish a complete, synchronized file using an atomic rename on the same filesystem.
+      const stagingPath = path.join(
+        path.dirname(filePath),
+        `${this.stagingPrefix(storageKey)}${randomUUID()}.upload`,
+      );
+      const file = await fs.open(stagingPath, "wx");
+      try {
+        try {
+          await file.writeFile(buffer);
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await fs.rename(stagingPath, filePath);
+      } catch (error) {
+        try {
+          await this.unlinkIfExists(stagingPath);
+        } catch (cleanupError) {
+          console.error(
+            `Failed to clean staging file: ${stagingPath}`,
+            cleanupError,
+          );
+        }
+        throw error;
+      }
     }
     // Flush the file entry and all date-directory entries through the upload root.
     // Repeat on recovery because a prior attempt may have failed after file synchronization.
@@ -292,14 +321,8 @@ export class FileStorageService {
   async deleteFile(storageKey: string): Promise<void> {
     const filePath = this.getFilePath(storageKey);
 
-    try {
-      await fs.unlink(filePath);
-    } catch (error) {
-      // 파일이 없어도 에러 무시 (idempotent)
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw error;
-      }
-    }
+    await this.deleteStagedFiles(storageKey);
+    await this.unlinkIfExists(filePath);
     // Persist the unlink before callers finalize a deletion. If an earlier attempt
     // already removed the file or directory, synchronize the nearest existing parent.
     let directory = path.dirname(path.resolve(filePath));
@@ -317,6 +340,30 @@ export class FileStorageService {
         directory = parent;
       }
     }
+  }
+
+  /** Remove only abandoned staging files belonging to a recorded storage key. */
+  async deleteStagedFiles(storageKey: string): Promise<void> {
+    const directory = path.dirname(this.getFilePath(storageKey));
+    let entries: string[];
+    try {
+      entries = await fs.readdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const prefix = this.stagingPrefix(storageKey);
+    const attempts = entries.filter(
+      (name) =>
+        name.startsWith(prefix) &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.upload$/.test(
+          name.slice(prefix.length),
+        ),
+    );
+    await Promise.all(
+      attempts.map((name) => this.unlinkIfExists(path.join(directory, name))),
+    );
+    if (attempts.length) await this.syncDirectory(directory);
   }
 
   /**
@@ -338,6 +385,18 @@ export class FileStorageService {
    */
   async ensureUploadDir(): Promise<void> {
     await fs.mkdir(this.uploadDir, { recursive: true });
+  }
+
+  private stagingPrefix(storageKey: string): string {
+    return `.${createHash("sha256").update(storageKey).digest("hex")}.`;
+  }
+
+  private async unlinkIfExists(filePath: string): Promise<void> {
+    try {
+      await fs.unlink(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
 
   private async syncDirectory(directory: string): Promise<void> {
