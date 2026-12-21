@@ -280,23 +280,26 @@ export function createAdminPostRoute(
         const body = request.body;
 
         // publishedAt이 문자열로 전달된 경우 Date로 변환
-        const post = await postService.createPost({
-          title: body.title,
-          contentMd: body.contentMd,
-          categoryId: body.categoryId,
-          summary: body.summary,
-          description: body.description,
-          thumbnailUrl: body.thumbnailUrl,
-          visibility: body.visibility,
-          searchIndexable: body.searchIndexable,
-          status: body.status,
-          commentStatus: body.commentStatus,
-          isPinned: body.isPinned,
-          tags: body.tags,
-          publishedAt: body.publishedAt
-            ? new Date(body.publishedAt)
-            : undefined,
-        });
+        const post = await postService.createPost(
+          {
+            title: body.title,
+            contentMd: body.contentMd,
+            categoryId: body.categoryId,
+            summary: body.summary,
+            description: body.description,
+            thumbnailUrl: body.thumbnailUrl,
+            visibility: body.visibility,
+            searchIndexable: body.searchIndexable,
+            status: body.status,
+            commentStatus: body.commentStatus,
+            isPinned: body.isPinned,
+            tags: body.tags,
+            publishedAt: body.publishedAt
+              ? new Date(body.publishedAt)
+              : undefined,
+          },
+          request.admin!.id,
+        );
 
         return reply.status(201).send({
           post: {
@@ -383,7 +386,7 @@ export function createAdminPostRoute(
             : undefined,
         };
 
-        const post = await postService.updatePost(id, input);
+        const post = await postService.updatePost(id, input, request.admin!.id);
 
         return reply.status(200).send({
           post: {

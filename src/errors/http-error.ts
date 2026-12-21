@@ -1,3 +1,5 @@
+import type { InvalidAssetReference } from "@src/services/asset-references";
+
 export const HttpStatus = {
   CONTINUE: 100,
   SWITCHING_PROTOCOLS: 101,
@@ -56,6 +58,7 @@ export class HttpError extends Error {
     statusCode: number,
     message: string,
     readonly code?: string,
+    readonly invalidReferences?: InvalidAssetReference[],
   ) {
     super(message);
     this.name = "HttpError";
@@ -64,6 +67,19 @@ export class HttpError extends Error {
 
   static badRequest(message: string) {
     return new HttpError(HttpStatus.BAD_REQUEST, message);
+  }
+
+  static assetReferences(invalidReferences: InvalidAssetReference[]) {
+    const invalid = invalidReferences.some(
+      (ref) => ref.reason === "pending" || ref.reason === "invalid",
+    );
+
+    return new HttpError(
+      invalid ? 400 : 409,
+      "이미지 업로드를 완료하거나 해당 이미지를 다시 선택 또는 제거해 주세요.",
+      invalid ? "ASSET_REFERENCE_INVALID" : "ASSET_REFERENCE_UNAVAILABLE",
+      invalidReferences,
+    );
   }
 
   static unauthorized(message: string) {

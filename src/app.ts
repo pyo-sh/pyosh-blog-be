@@ -171,6 +171,9 @@ export async function buildApp(): Promise<FastifyInstance> {
         error: error.name,
         message: error.message,
         ...(error.code ? { code: error.code } : {}),
+        ...(error.invalidReferences
+          ? { invalidReferences: error.invalidReferences }
+          : {}),
       });
     }
 

@@ -11,6 +11,7 @@ export * from "./tags";
 export * from "./assets";
 export * from "./posts";
 export * from "./post-tags";
+export * from "./post-assets";
 export * from "./comments";
 export * from "./guestbook";
 export * from "./stats";

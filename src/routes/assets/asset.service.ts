@@ -10,6 +10,7 @@ import {
   type NewAssetCategory,
 } from "@src/db/schema/assets";
 import * as schema from "@src/db/schema/index";
+import { postAssetTable } from "@src/db/schema/post-assets";
 import { HttpError } from "@src/errors/http-error";
 import {
   FileStorageService,
@@ -334,16 +335,15 @@ export class AssetService {
   async deleteAssets(ids: number[]): Promise<void> {
     if (ids.length === 0) return;
     const assets = await this.db.transaction(async (tx) => {
-      const assets = await tx
-        .select()
-        .from(assetTable)
-        .where(
-          and(
-            inArray(assetTable.id, ids),
-            eq(assetTable.retentionStatus, "permanent"),
-          ),
-        )
-        .for("update");
+      const assets: Asset[] = [];
+      for (const id of [...new Set(ids)].sort((a, b) => a - b)) {
+        const [asset] = await tx
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, id))
+          .for("update");
+        if (asset?.retentionStatus === "permanent") assets.push(asset);
+      }
       if (assets.length) {
         await tx
           .update(assetTable)
@@ -355,6 +355,14 @@ export class AssetService {
             ),
           );
       }
+
+      if (assets.length)
+        await tx.delete(postAssetTable).where(
+          inArray(
+            postAssetTable.assetId,
+            assets.map((asset) => asset.id),
+          ),
+        );
 
       return assets;
     });

@@ -1,0 +1,643 @@
+import { mkdir, writeFile, unlink } from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { FastifyInstance } from "fastify";
+import { eq } from "drizzle-orm";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { cleanup, createTestApp, injectAuth } from "@test/helpers/app";
+import {
+  seedAdmin,
+  seedAsset,
+  seedCategory,
+  seedPost,
+  truncateAll,
+} from "@test/helpers/seed";
+import { db } from "@src/db/client";
+import {
+  assetTable,
+  postAssetTable,
+  postTable,
+  type NewAsset,
+} from "@src/db/schema";
+import { PostService } from "@src/routes/posts/post.service";
+import { TagService } from "@src/routes/tags/tag.service";
+import {
+  backfillPostAssets,
+  type BackfillEvent,
+} from "@src/services/post-assets-backfill";
+import { FileStorageService } from "@src/services/file-storage.service";
+import { syncPostAssets } from "@src/services/post-assets.service";
+
+vi.hoisted(() => {
+  vi.stubEnv(
+    "ASSET_PUBLIC_BASES",
+    "https://api.pyosh.com,https://site.test/api,https://site.test",
+  );
+});
+
+describe("Post asset transactions (Fastify / MySQL)", () => {
+  let app: FastifyInstance;
+  let cookie: string;
+  let adminId: number;
+  let categoryId: number;
+  const paths: string[] = [];
+  const storage = new FileStorageService();
+
+  beforeAll(async () => {
+    app = await createTestApp();
+  });
+  afterAll(async () => {
+    for (const file of paths)
+      await unlink(file).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    await cleanup(app);
+    vi.unstubAllEnvs();
+  });
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    await truncateAll();
+    adminId = (await seedAdmin()).id;
+    categoryId = (await seedCategory()).id;
+    cookie = await injectAuth(app);
+  });
+
+  async function asset(overrides: Partial<NewAsset> = {}) {
+    const row = await seedAsset(overrides);
+    const file = storage.getFilePath(row.storageKey);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, Buffer.from("test image"));
+    paths.push(file);
+    return { ...row, url: `/uploads/${row.storageKey}` };
+  }
+  function create(payload: Record<string, unknown> = {}) {
+    return app.inject({
+      method: "POST",
+      url: "/admin/posts",
+      headers: { cookie },
+      payload: { title: "Assets", contentMd: "body", categoryId, ...payload },
+    });
+  }
+  function patch(id: number, payload: Record<string, unknown>) {
+    return app.inject({
+      method: "PATCH",
+      url: `/admin/posts/${id}`,
+      headers: { cookie },
+      payload,
+    });
+  }
+  async function relations(id: number) {
+    return (
+      await db
+        .select()
+        .from(postAssetTable)
+        .where(eq(postAssetTable.postId, id))
+    )
+      .map((row) => row.assetId)
+      .sort((a, b) => a - b);
+  }
+
+  it("integrates #130 upload, post confirmation, and idempotent upload retry without changing the URL", async () => {
+    const attachmentId = randomUUID();
+    const boundary = "post-asset-integration";
+    const payload = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="metadata"\r\n\r\n${JSON.stringify([{ attachmentId }])}\r\n--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="editor.svg"\r\nContent-Type: image/svg+xml\r\n\r\n`,
+      ),
+      Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" /></svg>',
+      ),
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const upload = () =>
+      app.inject({
+        method: "POST",
+        url: "/assets/upload/temporary",
+        headers: {
+          cookie,
+          "content-type": `multipart/form-data; boundary=${boundary}`,
+        },
+        payload,
+      });
+    const initial = await upload();
+    expect(initial.statusCode, initial.body).toBe(201);
+    const a = initial.json().assets[0];
+    const [stored] = await db
+      .select()
+      .from(assetTable)
+      .where(eq(assetTable.id, a.id));
+    paths.push(storage.getFilePath(stored.storageKey));
+    expect(a.retentionStatus).toBe("temporary");
+    expect(
+      (await create({ contentMd: `![](${a.url})`, thumbnailUrl: a.url }))
+        .statusCode,
+    ).toBe(201);
+    const retry = await upload();
+    expect(retry.statusCode, retry.body).toBe(201);
+    expect(retry.json().assets[0]).toMatchObject({
+      id: a.id,
+      url: a.url,
+      retentionStatus: "permanent",
+      expiresAt: null,
+    });
+    expect((await app.inject({ method: "GET", url: a.url })).statusCode).toBe(
+      200,
+    );
+  });
+
+  it.each(["draft", "archived", "published"])(
+    "promotes and deduplicates body/thumbnail on %s create",
+    async (status) => {
+      const uploaded = await asset({
+        retentionStatus: "temporary",
+        uploadAdminId: adminId,
+        expiresAt: new Date(Date.now() + 72 * 3600_000),
+      });
+      const contentMd = `\uFEFF![a [b]](<${uploaded.url}> "title")\r\n![][ref]\r\n\r\n[ref]: ${uploaded.url}`;
+      const result = await create({
+        contentMd,
+        thumbnailUrl: uploaded.url,
+        status,
+        visibility: "private",
+        tags: ["asset"],
+      });
+      expect(result.statusCode, result.body).toBe(201);
+      const post = result.json().post;
+      expect(post.contentMd).toBe(contentMd);
+      expect(post.tags[0].name).toBe("asset");
+      expect(await relations(post.id)).toEqual([uploaded.id]);
+      expect((await db.select().from(assetTable))[0]).toMatchObject({
+        retentionStatus: "permanent",
+        expiresAt: null,
+        storageKey: uploaded.storageKey,
+      });
+      expect((await patch(post.id, { status: "published" })).statusCode).toBe(
+        200,
+      );
+      expect((await patch(post.id, { status: "draft" })).statusCode).toBe(200);
+      expect(await relations(post.id)).toEqual([uploaded.id]);
+    },
+  );
+
+  it("diffs final PATCH content, preserves omitted thumbnail, honors null and shared permanent assets", async () => {
+    const a = await asset();
+    const b = await asset();
+    const first = (
+      await create({ contentMd: `![](${a.url})`, thumbnailUrl: a.url })
+    ).json().post;
+    const second = (await create({ thumbnailUrl: a.url })).json().post;
+    expect(
+      (await patch(first.id, { contentMd: `![](${b.url})` })).statusCode,
+    ).toBe(200);
+    expect(await relations(first.id)).toEqual([a.id, b.id]);
+    expect((await patch(first.id, { thumbnailUrl: null })).statusCode).toBe(
+      200,
+    );
+    expect(await relations(first.id)).toEqual([b.id]);
+    expect(await relations(second.id)).toEqual([a.id]);
+    await patch(first.id, { contentMd: "removed" });
+    await patch(second.id, { thumbnailUrl: null });
+    expect(await relations(first.id)).toEqual([]);
+    expect(
+      (await db.select().from(assetTable)).every(
+        (row) => row.retentionStatus === "permanent",
+      ),
+    ).toBe(true);
+  });
+
+  it("uses explicit API/proxy/same-origin bases and safe encoding while preserving the original destinations", async () => {
+    const a = await asset({ storageKey: "2026/12/한글 image.png" });
+    const key = a.storageKey.split("/").map(encodeURIComponent).join("/");
+    for (const prefix of [
+      "https://api.pyosh.com",
+      "https://site.test/api",
+      "/api",
+      "https://site.test",
+    ]) {
+      const url = `${prefix}/uploads/${key}?size=2#image`;
+      const result = await create({
+        contentMd: `![image](<${url}>)`,
+        thumbnailUrl: url,
+      });
+      expect(result.statusCode, result.body).toBe(201);
+      expect(result.json().post.thumbnailUrl).toBe(url);
+      expect(await relations(result.json().post.id)).toEqual([a.id]);
+    }
+    expect(
+      (
+        await create({
+          thumbnailUrl: "https://api.pyosh.com/uploads/missing.png",
+        })
+      ).statusCode,
+    ).toBe(409);
+    expect(
+      (
+        await create({
+          thumbnailUrl: "https://api.pyosh.com.evil/uploads/missing.png",
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (
+        await create({
+          thumbnailUrl: "https://api.pyosh.com/uploads/%2e%2e/secret",
+        })
+      ).statusCode,
+    ).toBe(400);
+  });
+
+  it.each([
+    ["temporary", "expired"],
+    ["reserved", "uploading"],
+    ["deleting", "deleting"],
+    ["deleted", "missing"],
+  ] as const)(
+    "returns serialized 409 details for %s and rolls back post data",
+    async (retentionStatus, reason) => {
+      const a = await asset({
+        retentionStatus,
+        uploadAdminId: adminId,
+        expiresAt: new Date(Date.now() - 1000),
+      });
+      const result = await create({ contentMd: `![](${a.url})` });
+      expect(result.statusCode, result.body).toBe(409);
+      expect(result.json()).toMatchObject({
+        statusCode: 409,
+        error: "HttpError",
+        code: "ASSET_REFERENCE_UNAVAILABLE",
+        invalidReferences: [{ field: "contentMd", url: a.url, reason }],
+      });
+      expect(await db.select().from(postTable)).toEqual([]);
+      expect(await db.select().from(postAssetTable)).toEqual([]);
+    },
+  );
+
+  it("validates temporary ownership, permits the common permanent library, and checks missing files/case", async () => {
+    const other = await seedAdmin({ username: "other" });
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: other.id,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(409);
+    await db
+      .update(assetTable)
+      .set({ retentionStatus: "permanent" })
+      .where(eq(assetTable.id, a.id));
+    expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(201);
+    expect(
+      (
+        await create({
+          thumbnailUrl: a.url.toUpperCase().replace("/UPLOADS/", "/uploads/"),
+        })
+      ).statusCode,
+    ).toBe(409);
+    await unlink(storage.getFilePath(a.storageKey));
+    expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(409);
+  });
+
+  it("rejects actual pending placeholders in both fields, even on old posts, but permits literal examples", async () => {
+    for (const payload of [
+      { contentMd: "![](pending-upload:abc)" },
+      { thumbnailUrl: "pending-upload:abc" },
+    ]) {
+      const result = await create(payload);
+      expect(result.statusCode).toBe(400);
+      expect(result.json()).toMatchObject({
+        code: "ASSET_REFERENCE_INVALID",
+        invalidReferences: [
+          {
+            url: "pending-upload:abc",
+            reason: "pending",
+            placeholderId: "abc",
+          },
+        ],
+      });
+    }
+    expect(
+      (
+        await create({
+          contentMd: "`![](pending-upload:abc)` [link](pending-upload:x)",
+        })
+      ).statusCode,
+    ).toBe(201);
+    const old = await seedPost(categoryId, {
+      contentMd: "![](pending-upload:old)",
+    });
+    expect((await patch(old.id, { title: "metadata" })).statusCode).toBe(400);
+  });
+
+  it("allows retained historical missing URLs but refuses newly added missing or malformed internal URLs", async () => {
+    const contentMd = "![old](/uploads/lost.png)";
+    const old = await seedPost(categoryId, {
+      contentMd,
+      thumbnailUrl: "/uploads/lost-thumb.png",
+    });
+    expect(
+      (await patch(old.id, { title: "metadata", contentMd })).statusCode,
+    ).toBe(200);
+    expect(
+      (await patch(old.id, { contentMd: "![](/uploads/new-missing.png)" }))
+        .statusCode,
+    ).toBe(409);
+    expect((await create({ contentMd })).statusCode).toBe(409);
+    const invalid = await create({
+      contentMd: "![](/uploads/%2e%2e/private.png)",
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json().invalidReferences[0].reason).toBe("invalid");
+    expect(
+      (
+        await create({
+          contentMd: "![](https://foreign.test/uploads/missing.png)",
+        })
+      ).statusCode,
+    ).toBe(201);
+    expect(
+      (await db.select().from(postTable).where(eq(postTable.id, old.id)))[0]
+        .contentMd,
+    ).toBe(contentMd);
+  });
+
+  it("rolls back promotion and relations on a later database failure, then reuses the uploaded URL", async () => {
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const service = new PostService(db, new TagService(db));
+    const spy = vi
+      .spyOn(
+        service as unknown as { getPostByIdInternal(): Promise<unknown> },
+        "getPostByIdInternal",
+      )
+      .mockRejectedValueOnce(new Error("read failed"));
+    await expect(
+      service.createPost(
+        { title: "rollback", categoryId, contentMd: `![](${a.url})` },
+        adminId,
+      ),
+    ).rejects.toThrow("read failed");
+    expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+      "temporary",
+    );
+    expect(await db.select().from(postTable)).toEqual([]);
+    expect(await db.select().from(postAssetTable)).toEqual([]);
+    spy.mockRestore();
+    expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(201);
+  });
+
+  it("merges simultaneous partial PATCHes against the locked latest post and serializes shared promotion", async () => {
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const b = await asset();
+    const post = (await create()).json().post;
+    const results = await Promise.all([
+      patch(post.id, { contentMd: `![](${a.url})` }),
+      patch(post.id, { thumbnailUrl: b.url }),
+    ]);
+    expect(results.map((r) => r.statusCode)).toEqual([200, 200]);
+    expect(await relations(post.id)).toEqual([a.id, b.id]);
+    const results2 = await Promise.all([
+      create({ thumbnailUrl: a.url }),
+      create({ thumbnailUrl: a.url }),
+    ]);
+    expect(results2.map((r) => r.statusCode)).toEqual([201, 201]);
+  });
+
+  it("rechecks a deletion claim with a current read even after a stale REPEATABLE READ snapshot", async () => {
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const post = await seedPost(categoryId, { contentMd: "unchanged" });
+    await db.transaction(async (tx) => {
+      await tx
+        .select()
+        .from(postTable)
+        .where(eq(postTable.id, post.id))
+        .for("update");
+      expect(
+        (await tx.select().from(assetTable).where(eq(assetTable.id, a.id)))[0]
+          .retentionStatus,
+      ).toBe("temporary");
+      // Simulate #131's asset-only claim transaction after the candidate snapshot.
+      await db.transaction(async (claim) => {
+        await claim
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, a.id))
+          .for("update");
+        await claim
+          .update(assetTable)
+          .set({ retentionStatus: "deleting" })
+          .where(eq(assetTable.id, a.id));
+      });
+      await expect(
+        syncPostAssets(
+          tx,
+          post.id,
+          { contentMd: `![](${a.url})` },
+          post,
+          adminId,
+        ),
+      ).rejects.toMatchObject({
+        statusCode: 409,
+        invalidReferences: [{ reason: "deleting" }],
+      });
+    });
+    expect(await relations(post.id)).toEqual([]);
+    expect(
+      (await db.select().from(postTable).where(eq(postTable.id, post.id)))[0]
+        .contentMd,
+    ).toBe("unchanged");
+    expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+      "deleting",
+    );
+  });
+
+  it("does not promote an expired PATCH asset or overwrite the previous post and relations", async () => {
+    const original = await asset();
+    const expired = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() - 1000),
+    });
+    const post = (await create({ thumbnailUrl: original.url })).json().post;
+    const result = await patch(post.id, {
+      thumbnailUrl: expired.url,
+      title: "must roll back",
+    });
+    expect(result.statusCode).toBe(409);
+    expect(result.json().invalidReferences).toEqual([
+      { field: "thumbnailUrl", url: expired.url, reason: "expired" },
+    ]);
+    expect(await relations(post.id)).toEqual([original.id]);
+    expect(
+      (await db.select().from(postTable).where(eq(postTable.id, post.id)))[0],
+    ).toMatchObject({ title: post.title, thumbnailUrl: original.url });
+  });
+
+  it("resumes a backfill interrupted between post transactions and reports ambiguous mappings separately", async () => {
+    const a = await asset({ storageKey: "2026/12/Exact.png" });
+    const first = await seedPost(categoryId, { thumbnailUrl: a.url });
+    const second = await seedPost(categoryId, {
+      contentMd: "![](/uploads/missing.png)",
+    });
+    const third = await seedPost(categoryId, { thumbnailUrl: a.url });
+    await expect(
+      backfillPostAssets(db, {
+        report: () => {
+          throw new Error("interrupted");
+        },
+      }),
+    ).rejects.toThrow("interrupted");
+    expect(await relations(first.id)).toEqual([a.id]);
+    expect(await relations(third.id)).toEqual([]);
+    await backfillPostAssets(db);
+    expect(await relations(third.id)).toEqual([a.id]);
+    expect(await relations(second.id)).toEqual([]);
+    const ambiguous = await seedPost(categoryId, {
+      thumbnailUrl: a.url.replace("Exact", "exact"),
+    });
+    const events: BackfillEvent[] = [];
+    await backfillPostAssets(db, { report: (event) => events.push(event) });
+    expect(events).toContainEqual({
+      postId: ambiguous.id,
+      field: "thumbnailUrl",
+      url: ambiguous.thumbnailUrl,
+      reason: "ambiguous",
+    });
+    expect(await relations(ambiguous.id)).toEqual([]);
+  });
+
+  it("keeps soft-delete/restore references and cascades hard/bulk delete without deleting assets", async () => {
+    const a = await asset();
+    const p = (await create({ thumbnailUrl: a.url })).json().post;
+    const q = (await create({ thumbnailUrl: a.url })).json().post;
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/admin/posts/${p.id}`,
+          headers: { cookie },
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(await relations(p.id)).toEqual([a.id]);
+    expect(
+      (
+        await app.inject({
+          method: "PUT",
+          url: `/admin/posts/${p.id}/restore`,
+          headers: { cookie },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(await relations(p.id)).toEqual([a.id]);
+    expect(
+      (
+        await app.inject({
+          method: "DELETE",
+          url: `/admin/posts/${p.id}/hard`,
+          headers: { cookie },
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(
+      (
+        await app.inject({
+          method: "PATCH",
+          url: "/admin/posts/bulk",
+          headers: { cookie },
+          payload: { ids: [q.id], action: "hard_delete" },
+        })
+      ).statusCode,
+    ).toBe(204);
+    expect(await db.select().from(postAssetTable)).toEqual([]);
+    expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+      "permanent",
+    );
+  });
+
+  it("manual permanent deletion detaches relations without removing the post, including attachment tombstones", async () => {
+    for (const attachmentId of [null, "11111111-1111-4111-8111-111111111111"]) {
+      const a = await asset({
+        attachmentId,
+        uploadAdminId: attachmentId ? adminId : null,
+      });
+      const p = (await create({ thumbnailUrl: a.url })).json().post;
+      const result = await app.inject({
+        method: "DELETE",
+        url: `/assets/${a.id}`,
+        headers: { cookie },
+      });
+      expect(result.statusCode, result.body).toBe(204);
+      expect(await relations(p.id)).toEqual([]);
+      expect((await patch(p.id, { title: "retained" })).statusCode).toBe(200);
+      expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(409);
+    }
+  });
+
+  it("backfills every post lifecycle without rewriting content, dates or retention and verifies gaps on rerun", async () => {
+    const a = await asset();
+    const missing = await seedAsset();
+    const expectedIds: number[] = [];
+    for (const status of ["draft", "archived", "published"] as const) {
+      for (const deletedAt of [null, new Date()]) {
+        const p = await seedPost(categoryId, {
+          status,
+          visibility: "private",
+          deletedAt,
+          contentMd: `![](${a.url}) ![](/uploads/${missing.storageKey}) ![](https://foreign.test/uploads/x.png)`,
+          thumbnailUrl: a.url,
+        });
+        expectedIds.push(p.id);
+      }
+    }
+    const before = await db.select().from(postTable);
+    const events: BackfillEvent[] = [];
+    expect(
+      (await backfillPostAssets(db, { verifyOnly: true })).mismatches,
+    ).toBe(6);
+    expect(
+      (await backfillPostAssets(db, { report: (event) => events.push(event) }))
+        .posts,
+    ).toBe(6);
+    expect(events.some((event) => event.reason === "external")).toBe(true);
+    expect(events.some((event) => event.reason === "missing")).toBe(true);
+    expect((await backfillPostAssets(db)).mismatches).toBe(0);
+    expect(
+      (await backfillPostAssets(db, { verifyOnly: true })).mismatches,
+    ).toBe(0);
+    for (const id of expectedIds) expect(await relations(id)).toEqual([a.id]);
+    expect(await db.select().from(postTable)).toEqual(before);
+    expect(
+      (await db.select().from(assetTable)).every(
+        (row) => row.retentionStatus === "permanent",
+      ),
+    ).toBe(true);
+    await db
+      .delete(postAssetTable)
+      .where(eq(postAssetTable.postId, expectedIds[0]));
+    expect(
+      (await backfillPostAssets(db, { verifyOnly: true })).mismatches,
+    ).toBe(1);
+    await backfillPostAssets(db);
+    expect(
+      (await backfillPostAssets(db, { verifyOnly: true })).mismatches,
+    ).toBe(0);
+  });
+});

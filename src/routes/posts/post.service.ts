@@ -29,6 +29,7 @@ import {
   buildSearchIndexablePostWhere,
 } from "@src/routes/posts/post.visibility";
 import { TagService } from "@src/routes/tags/tag.service";
+import { syncPostAssets } from "@src/services/post-assets.service";
 import {
   buildPaginatedResponse,
   calculateOffset,
@@ -249,7 +250,10 @@ export class PostService {
   /**
    * 게시글 생성 (트랜잭션)
    */
-  async createPost(input: CreatePostInput): Promise<PostDetail> {
+  async createPost(
+    input: CreatePostInput,
+    adminId?: number,
+  ): Promise<PostDetail> {
     const runCreate = async () => {
       // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
       const tagIds: number[] =
@@ -287,6 +291,8 @@ export class PostService {
 
         const [result] = await tx.insert(postTable).values(newPost);
         const postId = Number(result.insertId);
+
+        await syncPostAssets(tx, postId, newPost, undefined, adminId);
 
         const resolvedSlug = await this.resolvePostSlug(
           tx,
@@ -330,7 +336,11 @@ export class PostService {
   /**
    * 게시글 수정 (트랜잭션)
    */
-  async updatePost(id: number, input: UpdatePostInput): Promise<PostDetail> {
+  async updatePost(
+    id: number,
+    input: UpdatePostInput,
+    adminId?: number,
+  ): Promise<PostDetail> {
     const runUpdate = async () => {
       // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
       const newTagIds: number[] | undefined =
@@ -344,7 +354,8 @@ export class PostService {
           .select()
           .from(postTable)
           .where(eq(postTable.id, id))
-          .limit(1);
+          .limit(1)
+          .for("update");
 
         if (existing.length === 0) {
           throw HttpError.notFound("Post not found.");
@@ -352,6 +363,19 @@ export class PostService {
 
         const nextStatus = input.status ?? existing[0].status;
         const nextContentMd = input.contentMd ?? existing[0].contentMd;
+        await syncPostAssets(
+          tx,
+          id,
+          {
+            contentMd: nextContentMd,
+            thumbnailUrl:
+              input.thumbnailUrl !== undefined
+                ? input.thumbnailUrl
+                : existing[0].thumbnailUrl,
+          },
+          existing[0],
+          adminId,
+        );
         const nextSummary =
           input.summary !== undefined ? input.summary : existing[0].summary;
         const nextPublishedAt =

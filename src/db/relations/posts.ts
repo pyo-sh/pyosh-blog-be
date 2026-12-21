@@ -1,5 +1,7 @@
 import { relations } from "drizzle-orm";
+import { assetTable } from "../schema/assets";
 import { categoryTable } from "../schema/categories";
+import { postAssetTable } from "../schema/post-assets";
 import { postTagTable } from "../schema/post-tags";
 import { postTable } from "../schema/posts";
 import { tagTable } from "../schema/tags";
@@ -13,6 +15,22 @@ export const postsRelations = relations(postTable, ({ one, many }) => ({
     references: [categoryTable.id],
   }),
   postTags: many(postTagTable),
+  postAssets: many(postAssetTable),
+}));
+
+export const assetsRelations = relations(assetTable, ({ many }) => ({
+  postAssets: many(postAssetTable),
+}));
+
+export const postAssetsRelations = relations(postAssetTable, ({ one }) => ({
+  post: one(postTable, {
+    fields: [postAssetTable.postId],
+    references: [postTable.id],
+  }),
+  asset: one(assetTable, {
+    fields: [postAssetTable.assetId],
+    references: [assetTable.id],
+  }),
 }));
 
 /**

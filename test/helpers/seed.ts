@@ -23,6 +23,7 @@ import { hashPassword } from "@src/shared/password";
 
 /** 테스트 실행 순서대로 TRUNCATE할 테이블 목록 (FK 의존성 역순) */
 const ALL_TABLES = [
+  "post_asset_tb",
   "post_tag_tb",
   "comment_tb",
   "guestbook_entry_tb",

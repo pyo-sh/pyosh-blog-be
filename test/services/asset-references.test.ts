@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import {
+  extractAssetReferences,
+  resolveAssetDestination,
+} from "@src/services/asset-references";
+
+describe("Markdown asset references", () => {
+  it("extracts renderer image nodes, definitions, escapes and entities without rewriting input", async () => {
+    const contentMd =
+      '\uFEFF![nested [alt] and \\]](</uploads/a.png?x=1&amp;y=2> "title")\r\n' +
+      '![reference][ref]\r\n![ref]\r\n\r\n[ref]: /uploads/b\\(1\\).png "title"\r\n' +
+      "![again](/uploads/a.png)\r\n| image |\r\n| --- |\r\n| ![](/uploads/table.png) |";
+    expect(
+      await extractAssetReferences({
+        contentMd,
+        thumbnailUrl: "/uploads/thumb.png",
+      }),
+    ).toEqual([
+      { field: "contentMd", url: "/uploads/a.png?x=1&y=2" },
+      { field: "contentMd", url: "/uploads/b(1).png" },
+      { field: "contentMd", url: "/uploads/b(1).png" },
+      { field: "contentMd", url: "/uploads/a.png" },
+      { field: "contentMd", url: "/uploads/table.png" },
+      { field: "thumbnailUrl", url: "/uploads/thumb.png" },
+    ]);
+  });
+
+  it("ignores literal placeholders, fenced/indented/inline code, prose, links and unused definitions", async () => {
+    const contentMd =
+      "pending-upload:literal [link](pending-upload:link)\n\n" +
+      "`![](pending-upload:inline)`\n\n```md\n![](pending-upload:fenced)\n```\n\n" +
+      "    ![](pending-upload:indented)\n\n[unused]: pending-upload:definition\n\n" +
+      "![](pending-upload:real)";
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "pending-upload:real" },
+    ]);
+  });
+
+  it.each([
+    ["/uploads/2026/a%20b.png?size=2#image", "internal"],
+    ["/uploads/2026/a%28b%29.png?size=2#image", "internal"],
+    ["/uploads/../secret.png", "invalid"],
+    ["/uploads/%2e%2e/secret.png", "invalid"],
+    ["/uploads/2026%2fsecret.png", "invalid"],
+    ["/uploads/2026/%252e.png", "invalid"],
+    ["/uploads/a\\b.png", "invalid"],
+    ["/uploads//a.png", "invalid"],
+    ["https://foreign.test/uploads/a.png", "external"],
+    ["https://api.test.evil/uploads/a.png", "external"],
+    ["//api.test/uploads/a.png", "external"],
+    ["/api2/uploads/a.png", "external"],
+    ["https://api.test/uploads/a.png", "internal"],
+    ["https://web.test/api/uploads/a.png", "internal"],
+    ["/api/uploads/a.png", "internal"],
+    ["pending-upload:123", "pending"],
+  ])("maps %s as %s", (url, kind) => {
+    expect(
+      resolveAssetDestination(url, ["https://api.test", "https://web.test/api"])
+        .kind,
+    ).toBe(kind);
+  });
+});

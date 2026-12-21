@@ -38,7 +38,11 @@ echo "[Deploy] Backups retained: $KEEP_BACKUPS"
 
 # 4. 이미지 빌드 + 컨테이너 교체
 echo "[Deploy] Building and starting containers..."
-docker compose up -d --build
+# Build while the old server is available, then stop ALL old writers before
+# migration/backfill. The new entrypoint verifies relations before listening.
+docker compose build blog
+docker compose stop blog
+docker compose up -d --no-build
 
 # 5. 이전 이미지 정리
 echo "[Deploy] Cleaning up dangling images..."

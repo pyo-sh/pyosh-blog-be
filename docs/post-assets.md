@@ -1,0 +1,106 @@
+# Post asset references (#132)
+
+POST/PATCH `/admin/posts` derive references from the final Markdown image AST
+(remark-parse 11 + remark-gfm 4) and thumbnail. The Markdown is stored unchanged.
+The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
+`pnpm build` copies it alongside the compiled CommonJS service.
+
+## URL and authorization contract
+
+- Canonical URLs are `/uploads/{storageKey}`. Query/fragment are ignored for
+  identification; percent encoding is decoded once. Keys must match the stored
+  key exactly, including case, even with MySQL's case-insensitive collation.
+- Set `ASSET_PUBLIC_BASES` to a comma-separated list of **actual public API
+  origins or proxy bases**, for example `https://api.example.com,https://example.com/api`.
+  These accept `https://api.example.com/uploads/key`,
+  `https://example.com/api/uploads/key`, and `/api/uploads/key`. A same-origin
+  deployment must explicitly include its public origin. Neither `CLIENT_URL`
+  nor the RSS `BASE_URL` implies a trusted API origin. External images are allowed
+  and never looked up by basename or asset ID.
+  The checked-in `cloudflared/docker-compose.yml` documents the current production
+  route `api.pyosh.com -> blog_container:5500`; configure
+  `ASSET_PUBLIC_BASES=https://api.pyosh.com` before the combined server release.
+- Dot segments, encoded separators, repeated encodings, controls and ambiguous
+  keys are rejected for newly referenced internal images. Existing broken
+  permanent destinations can remain in an existing post; adding a different
+  missing destination or creating a new post with one fails. Actual
+  `pending-upload:` images always fail, including in historical posts.
+- Temporary assets require `request.admin.id === uploadAdminId`, a completed
+  upload, a present file, and an unexpired 72-hour upload window. Permanent assets
+  are shared by all authenticated administrators. Client ID arrays are ignored.
+- No separate confirmation endpoint exists. Promotion, reference changes and
+  post mutations commit or roll back together. Removed permanent assets remain
+  permanent. Soft deletion/restore retains references; hard/bulk deletion uses
+  FK cascades. Manual asset deletion detaches references and never deletes posts.
+
+## Frontend errors (#404)
+
+The shared error handler and Zod response schema preserve the following fields.
+Clients should use `code` and `invalidReferences`, without parsing the message.
+
+```json
+{
+  "statusCode": 409,
+  "error": "HttpError",
+  "message": "이미지 업로드를 완료하거나 해당 이미지를 다시 선택 또는 제거해 주세요.",
+  "code": "ASSET_REFERENCE_UNAVAILABLE",
+  "invalidReferences": [
+    {
+      "field": "contentMd",
+      "url": "/uploads/2026/12/example.png",
+      "reason": "expired"
+    }
+  ]
+}
+```
+
+400 `ASSET_REFERENCE_INVALID`: `pending` (with `placeholderId`) or `invalid`.
+409 `ASSET_REFERENCE_UNAVAILABLE`: `expired`, `missing`, `deleting`, `uploading`.
+`field` is `contentMd` or `thumbnailUrl`; `url` is the original parsed destination
+(Markdown entities/escapes are decoded by the renderer's parser). A normal
+409, such as the pinned-post limit, does not carry this reference error code.
+Executable HTTP fixtures live in `test/routes/post-assets.test.ts`.
+
+## Lock contract for cleanup (#131)
+
+1. Preserve the existing pinned-post named lock as the outer lock when needed.
+2. For PATCH, acquire the post row with `SELECT ... FOR UPDATE` before merging
+   omitted fields. Create owns its freshly inserted post row.
+3. Discover candidate asset IDs, then lock each asset by primary key in ascending
+   order using exclusive **current reads**. Discovery must precede other snapshot
+   reads in normal post transactions. Never trust candidate state from a
+   REPEATABLE READ snapshot. Check retention, expiry, owner and disk file under
+   these locks. Check expiry again immediately before promotion.
+4. Lock/update the post's relationship rows after asset locks. Use differences;
+   a thumbnail/body duplicate is one relationship.
+5. Cleanup/manual deletion acquires asset IDs in the same ascending order, never
+   a post row or pinned lock. Claim only eligible state under the lock; commit
+   `deleting` before unlinking. A save that wins promotes to permanent and is no
+   longer eligible for temporary cleanup. A claim that wins makes the save fail
+   with 409. Cleanup must recheck relationship absence under the asset lock and
+   must never delete permanent assets, including unreferenced legacy assets.
+
+## Backfill and release ordering
+
+The supported deployment is the single `blog` service in `docker-compose.yml`.
+`scripts/deploy.sh` builds the new image while the old server runs, then stops
+the old server **before** starting the new container. Its entrypoint runs schema
+migrations, backfill and a full verification pass before starting the listener.
+A failure exits the entrypoint without admitting write traffic. Stop every other
+writer/replica too if deploying outside this single-service topology; do not
+perform a rolling deployment across the final backfill boundary.
+
+`node build/src/scripts/backfill-post-assets.js` repairs and verifies;
+`--verify-only` checks without changing relationship rows and exits unsuccessfully
+when gaps remain. Run these with writers stopped, the upload volume mounted and
+the same `ASSET_PUBLIC_BASES` as the new server. Every post is included regardless
+of status, visibility or trash state. Each post commits separately, so interruption
+and reruns are safe. Neither post fields/timestamps nor asset retention changes.
+JSON diagnostics distinguish `external`, `missing`, `ambiguous`, `invalid`,
+`pending` and `unavailable` references. Review these deployment logs for legacy
+exceptions; verification checks every resolvable, present permanent asset while
+leaving historical missing/external files untouched.
+
+#130 and #132 must be released together after integration verification. Merging
+this PR does not publish a release or deploy. Deploy the server before enabling
+the new client (#404). Enable #131 cleanup only after the new client is verified.
