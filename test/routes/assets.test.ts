@@ -434,22 +434,101 @@ describe("Asset Routes", () => {
       }
     });
 
-    it("deduplicates simultaneous first requests", async () => {
+    it("deduplicates simultaneous first requests before waiting on the writer lock", async () => {
       const id = randomUUID();
-      const responses = await Promise.all([upload(id), upload(id)]);
-      for (const response of responses) {
-        expect([201, 409]).toContain(response.statusCode);
-        if (response.statusCode === 409)
-          expect(response.json().code).toBe("ASSET_UPLOAD_IN_PROGRESS");
+      const service = AssetService.prototype as unknown as {
+        getDefaultCategoryId(key: string): Promise<number>;
+      };
+      const getDefaultCategory = service.getDefaultCategoryId;
+      let bothMissed!: () => void;
+      const missed = new Promise<void>((resolve) => {
+        bothMissed = resolve;
+      });
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      const secondGate = new Promise<void>((resolve) => {
+        releaseSecond = resolve;
+      });
+      let firstMissed!: () => void;
+      const firstLookup = new Promise<void>((resolve) => {
+        firstMissed = resolve;
+      });
+      const categorySpy = vi
+        .spyOn(service, "getDefaultCategoryId")
+        .mockImplementationOnce(async function (this: typeof service, key) {
+          firstMissed();
+          await firstGate;
+          return getDefaultCategory.call(this, key);
+        })
+        .mockImplementationOnce(async function (this: typeof service, key) {
+          bothMissed();
+          await secondGate;
+          return getDefaultCategory.call(this, key);
+        });
+      const write = FileStorageService.prototype.writePreparedFile;
+      let writerEntered!: () => void;
+      let releaseWriter!: () => void;
+      const writerStarted = new Promise<void>((resolve) => {
+        writerEntered = resolve;
+      });
+      const writerGate = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+      const writeSpy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockImplementationOnce(async function (
+          this: FileStorageService,
+          key,
+          bytes,
+        ) {
+          writerEntered();
+          await writerGate;
+          await write.call(this, key, bytes);
+        });
+      const first = upload(id);
+      await firstLookup;
+      const second = upload(id);
+      try {
+        await missed;
+        releaseFirst();
+        await writerStarted;
+        releaseSecond();
+        const result = await Promise.race([
+          second,
+          new Promise<never>((_, reject) =>
+            setTimeout(
+              () => reject(new Error("Second request blocked on reservation")),
+              1500,
+            ),
+          ),
+        ]);
+        expect(result.statusCode).toBe(409);
+        expect(result.json().code).toBe("ASSET_UPLOAD_IN_PROGRESS");
+        // An unrelated new attachment can reserve and finish while the first writer is locked.
+        expect((await upload(randomUUID())).statusCode).toBe(201);
+      } finally {
+        releaseFirst();
+        releaseSecond();
+        releaseWriter();
+        await Promise.allSettled([first, second]);
+        categorySpy.mockRestore();
+        writeSpy.mockRestore();
       }
+      const response = await first;
+      expect(response.statusCode).toBe(201);
       const retry = await upload(id);
-      expect(retry.statusCode).toBe(201);
-      const [asset] = await db.select().from(assetTable);
-      expect(await db.select().from(assetTable)).toHaveLength(1);
-      expect(retry.json().assets[0].id).toBe(asset.id);
-      expect(await fs.readFile(path.join(uploadDir, asset.storageKey))).toEqual(
-        TINY_PNG,
-      );
+      expect(retry.json()).toEqual(response.json());
+      const rows = await db
+        .select()
+        .from(assetTable)
+        .where(eq(assetTable.attachmentId, id));
+      expect(rows).toHaveLength(1);
+      expect(
+        await fs.readFile(path.join(uploadDir, rows[0].storageKey)),
+      ).toEqual(TINY_PNG);
     });
 
     it("keeps a completed temporary attachment when the HTTP client cancels", async () => {
@@ -587,6 +666,44 @@ describe("Asset Routes", () => {
           id: reserved.id,
           retentionStatus: "temporary",
         });
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("keeps a reservation until the containing date directories are synchronized", async () => {
+      const id = randomUUID();
+      const open = fs.open;
+      let failDirectorySync = true;
+      const synced: string[] = [];
+      const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[1] === "r") {
+          synced.push(String(args[0]));
+          if (failDirectorySync) {
+            vi.spyOn(handle, "sync").mockRejectedValueOnce(
+              new Error("directory sync failed"),
+            );
+          }
+        }
+        return handle;
+      });
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          expect((await upload(id)).statusCode).toBe(500);
+          const [reserved] = await db.select().from(assetTable);
+          expect(reserved.retentionStatus).toBe("reserved");
+          expect(reserved.expiresAt).toBeNull();
+          expect(
+            await fs.readFile(path.join(uploadDir, reserved.storageKey)),
+          ).toEqual(TINY_PNG);
+        }
+        const [reserved] = await db.select().from(assetTable);
+        synced.length = 0;
+        failDirectorySync = false;
+        expect((await upload(id)).statusCode).toBe(201);
+        const month = path.dirname(path.join(uploadDir, reserved.storageKey));
+        expect(synced).toEqual([month, path.dirname(month), uploadDir]);
       } finally {
         spy.mockRestore();
       }

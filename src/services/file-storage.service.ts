@@ -261,6 +261,20 @@ export class FileStorageService {
     } finally {
       await file.close();
     }
+    // Flush the file entry and all date-directory entries through the upload root.
+    // Repeat on recovery because a prior attempt may have failed after file synchronization.
+    const uploadRoot = path.resolve(this.uploadDir);
+    let directory = path.dirname(path.resolve(filePath));
+    while (true) {
+      const handle = await fs.open(directory, "r");
+      try {
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      if (directory === uploadRoot) break;
+      directory = path.dirname(directory);
+    }
   }
 
   /**

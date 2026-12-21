@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { MySql2Database } from "drizzle-orm/mysql2";
+import { adminTable } from "@src/db/schema/admins";
 import {
   assetCategoryTable,
   assetTable,
@@ -198,33 +199,45 @@ export class AssetService {
     );
     const [existing] = await this.db.select().from(assetTable).where(key);
     if (existing) this.assertUploadKey(existing, digest);
-    if (!existing) {
-      const [uploadMetadata] = await this.prepareUploadMetadata(1, [metadata]);
-      try {
-        // Commit the storage key before any filesystem operation.
+    try {
+      if (!existing) {
+        const categoryId =
+          metadata.categoryId ?? (await this.getDefaultCategoryId("default"));
+        // Serialize reservation creation per administrator, without holding this lock during disk I/O.
         await this.db.transaction(async (tx) => {
+          const [admin] = await tx
+            .select({ id: adminTable.id })
+            .from(adminTable)
+            .where(eq(adminTable.id, adminId))
+            .for("update");
+          if (!admin) throw HttpError.forbidden("Admin privileges required.");
+          // Recheck after acquiring the creator lock. A non-locking read avoids waiting on the writer row lock.
+          const [reservation] = await tx.select().from(assetTable).where(key);
+          if (reservation) {
+            this.assertUploadKey(reservation, digest);
+
+            return;
+          }
           const [category] = await tx
             .select({ id: assetCategoryTable.id })
             .from(assetCategoryTable)
-            .where(eq(assetCategoryTable.id, uploadMetadata.categoryId))
+            .where(eq(assetCategoryTable.id, categoryId))
             .for("update");
           if (!category)
             throw HttpError.badRequest("Asset category not found.");
+          // Commit the storage key before any filesystem operation.
           await tx.insert(assetTable).values({
             ...prepared,
-            ...uploadMetadata,
+            displayName,
+            categoryId,
             uploadAdminId: adminId,
             attachmentId: canonicalAttachmentId,
             uploadDigest: digest,
             retentionStatus: "reserved",
           });
         });
-      } catch (error) {
-        if (!this.isDuplicateEntry(error)) throw error;
       }
-    }
 
-    try {
       return await this.db.transaction(async (tx) => {
         const [asset] = await tx
           .select()
@@ -264,7 +277,11 @@ export class AssetService {
         };
       });
     } catch (error) {
-      if (this.databaseErrorCode(error) === "ER_LOCK_NOWAIT") {
+      if (
+        ["ER_LOCK_NOWAIT", "ER_LOCK_WAIT_TIMEOUT", "ER_LOCK_DEADLOCK"].includes(
+          this.databaseErrorCode(error) ?? "",
+        )
+      ) {
         throw HttpError.conflict(
           "Attachment upload is in progress.",
           "ASSET_UPLOAD_IN_PROGRESS",
