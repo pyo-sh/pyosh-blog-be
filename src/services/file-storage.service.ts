@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { imageSize } from "image-size";
+import { SaxesParser } from "saxes";
 import type { MultipartFile } from "@fastify/multipart";
 import { HttpError } from "@src/errors/http-error";
 import { getUploadDir } from "@src/shared/uploads";
@@ -50,50 +51,108 @@ function validateWebP(buffer: Buffer): boolean {
   );
 }
 
-function decodeXmlEntities(value: string): string {
-  return value.replace(
-    /&#(?:x([0-9a-f]+)|([0-9]+));/gi,
-    (_match, hex, decimal) => {
-      const codePoint = parseInt(hex ?? decimal, hex ? 16 : 10);
-      if (!Number.isFinite(codePoint)) return "";
-
-      try {
-        return String.fromCodePoint(codePoint);
-      } catch {
-        return "";
-      }
-    },
-  );
-}
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_ELEMENTS = new Set([
+  "svg",
+  "g",
+  "defs",
+  "symbol",
+  "title",
+  "desc",
+  "metadata",
+  "style",
+  "switch",
+  "path",
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "text",
+  "tspan",
+  "linearGradient",
+  "radialGradient",
+  "stop",
+  "clipPath",
+  "mask",
+  "pattern",
+  "marker",
+  "filter",
+  "feBlend",
+  "feColorMatrix",
+  "feComponentTransfer",
+  "feComposite",
+  "feConvolveMatrix",
+  "feDiffuseLighting",
+  "feDisplacementMap",
+  "feDistantLight",
+  "feDropShadow",
+  "feFlood",
+  "feFuncA",
+  "feFuncB",
+  "feFuncG",
+  "feFuncR",
+  "feGaussianBlur",
+  "feMerge",
+  "feMergeNode",
+  "feMorphology",
+  "feOffset",
+  "fePointLight",
+  "feSpecularLighting",
+  "feSpotLight",
+  "feTile",
+  "feTurbulence",
+]);
 
 function validateSvg(buffer: Buffer): boolean {
-  const content = buffer.toString("utf8").trimStart();
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    const parser = new SaxesParser({ xmlns: true });
+    let valid = true;
+    let rootSeen = false;
+    parser.on("error", () => {
+      valid = false;
+    });
+    parser.on("doctype", () => {
+      valid = false;
+    });
+    parser.on("processinginstruction", () => {
+      valid = false;
+    });
+    parser.on("xmldecl", (declaration) => {
+      if (
+        declaration.encoding &&
+        declaration.encoding.toLowerCase() !== "utf-8"
+      )
+        valid = false;
+    });
+    parser.on("opentag", (tag) => {
+      if (!rootSeen) {
+        rootSeen = true;
+        if (tag.local !== "svg") valid = false;
+      }
+      if (
+        (tag.uri !== SVG_NAMESPACE && tag.uri !== "") ||
+        !SVG_ELEMENTS.has(tag.local)
+      )
+        valid = false;
+      for (const attribute of Object.values(tag.attributes)) {
+        if (attribute.uri === "http://www.w3.org/2000/xmlns/") continue;
+        if (
+          /^on/i.test(attribute.local) ||
+          /^(href|src|base)$/i.test(attribute.local) ||
+          /javascript\s*:/i.test(attribute.value)
+        )
+          valid = false;
+      }
+    });
+    parser.write(text).close();
 
-  if (!content.startsWith("<svg") && !content.startsWith("<?xml")) {
+    return valid && rootSeen;
+  } catch {
     return false;
   }
-
-  const decoded = decodeXmlEntities(content);
-  const normalized = decoded.toLowerCase();
-  const hasSvgRoot = /<svg[\s>]/i.test(decoded);
-  const hasScript = /<script[\s>]/i.test(decoded);
-  const hasEventHandler = /\son[a-z]+\s*=/i.test(decoded);
-  const hasJavascriptUrl = /javascript\s*:/i.test(decoded);
-  const hasForeignObject = /<foreignobject[\s>]/i.test(decoded);
-  const hasLinkingAttr = /\s(?:href|xlink:href)\s*=/i.test(decoded);
-  const hasLinkingElement = /<(?:a|use|image|animate|set)\b/i.test(decoded);
-
-  return (
-    hasSvgRoot &&
-    !hasScript &&
-    !hasEventHandler &&
-    !hasJavascriptUrl &&
-    !hasForeignObject &&
-    !hasLinkingAttr &&
-    !hasLinkingElement &&
-    !normalized.includes("<!entity") &&
-    !normalized.includes("<!doctype")
-  );
 }
 
 function validateFileContent(buffer: Buffer, mimeType: string): boolean {
@@ -164,31 +223,6 @@ export class FileStorageService {
       buffer,
       truncated,
     };
-  }
-
-  /**
-   * 파일을 로컬 디스크에 저장
-   * @param buffered 미리 버퍼링된 파일 데이터
-   * @returns 저장된 파일 정보
-   */
-  async saveFile(buffered: BufferedFile): Promise<SaveFileResult> {
-    const prepared = this.prepareFile(buffered);
-    try {
-      await this.writePreparedFile(prepared.storageKey, buffered.buffer);
-    } catch (error) {
-      // Permanent uploads do not have a durable reservation to recover the file.
-      try {
-        await this.deleteFile(prepared.storageKey);
-      } catch (cleanupError) {
-        console.error(
-          `Failed to clean up file after write failure: ${prepared.storageKey}`,
-          cleanupError,
-        );
-      }
-      throw error;
-    }
-
-    return prepared;
   }
 
   prepareFile(

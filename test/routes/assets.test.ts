@@ -296,6 +296,60 @@ describe("Asset Routes", () => {
       expect((await upload(randomUUID())).statusCode).toBe(201);
     });
 
+    it("rejects namespaced active SVG content and serves safe SVG under a sandbox policy", async () => {
+      const namespace = "http://www.w3.org/2000/svg";
+      for (const content of [
+        `<svg xmlns="${namespace}" xmlns:s="${namespace}"><s:script>alert(1)</s:script></svg>`,
+        `<svg xmlns="${namespace}" xmlns:s="${namespace}"><s:foreignObject><div xmlns="http://www.w3.org/1999/xhtml">active</div></s:foreignObject></svg>`,
+        `<svg xmlns="${namespace}" xmlns:x="http://www.w3.org/1999/xlink"><rect x:href="&#x6a;avascript:alert(1)"/></svg>`,
+        `<?xml-stylesheet href="https://example.test/active.css"?><svg xmlns="${namespace}"/>`,
+      ]) {
+        expect(
+          (
+            await upload(randomUUID(), {
+              mimeType: "image/svg+xml",
+              content: Buffer.from(content),
+            })
+          ).statusCode,
+        ).toBe(400);
+      }
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+      const safe = Buffer.from(
+        `<s:svg xmlns:s="${namespace}" width="1" height="1"><s:rect width="1" height="1" style="fill:red"/></s:svg>`,
+      );
+      const response = await upload(randomUUID(), {
+        mimeType: "image/svg+xml",
+        content: safe,
+      });
+      expect(response.statusCode).toBe(201);
+      const asset = response.json().assets[0];
+      expect(asset.url).toMatch(/\.svg$/);
+      const navigation = await app.inject({
+        method: "GET",
+        url: asset.url,
+        headers: {
+          "sec-fetch-dest": "document",
+          accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+      });
+      expect(navigation.statusCode).toBe(200);
+      expect(navigation.rawPayload).toEqual(safe);
+      expect(navigation.headers["content-type"]).toContain("image/svg+xml");
+      expect(navigation.headers["content-security-policy"]).toContain(
+        "sandbox;",
+      );
+      expect(navigation.headers["content-security-policy"]).toContain(
+        "default-src 'none'",
+      );
+      expect(navigation.headers["content-security-policy"]).not.toContain(
+        "allow-scripts",
+      );
+      expect(navigation.headers["content-security-policy"]).not.toContain(
+        "allow-same-origin",
+      );
+    });
+
     it("returns static URL, stable expiration, and hides temporary assets from management", async () => {
       const id = randomUUID();
       const res = await upload(id);
@@ -1264,9 +1318,11 @@ describe("Asset Routes", () => {
           .map((entry) => entry.name)
           .sort();
         const open = fs.open;
+        let syncFailed = false;
         const spy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
           const handle = await open(...args);
-          if ((args[1] === "r") === (kind === "directory")) {
+          if (!syncFailed && (args[1] === "r") === (kind === "directory")) {
+            syncFailed = true;
             vi.spyOn(handle, "sync").mockRejectedValueOnce(
               new Error("permanent sync failed"),
             );
@@ -1311,6 +1367,84 @@ describe("Asset Routes", () => {
         }
       },
     );
+
+    it("records a permanent reservation before staging and retains it when interrupted cleanup is unavailable", async () => {
+      let stagingPath = "";
+      const writeSpy = vi
+        .spyOn(FileStorageService.prototype, "writePreparedFile")
+        .mockImplementationOnce(async function (
+          this: FileStorageService,
+          key,
+          bytes,
+        ) {
+          const [reserved] = await db
+            .select()
+            .from(assetTable)
+            .where(eq(assetTable.storageKey, key));
+          expect(reserved).toMatchObject({
+            retentionStatus: "reserved",
+            attachmentId: null,
+            expiresAt: null,
+          });
+          const directory = path.join(
+            path.dirname(this.getFilePath(key)),
+            `.${createHash("sha256").update(key).digest("hex")}.upload`,
+          );
+          await fs.mkdir(directory, { recursive: true });
+          stagingPath = path.join(directory, `${randomUUID()}.upload`);
+          await fs.writeFile(stagingPath, bytes.subarray(0, 4));
+          throw new Error("interrupted before rename");
+        });
+      const updateSpy = vi.spyOn(db, "update").mockImplementationOnce(() => {
+        throw new Error("cleanup DB unavailable");
+      });
+      try {
+        const boundary = "permanent-interrupted-boundary";
+        const result = await app.inject({
+          method: "POST",
+          url: "/assets/upload",
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload: buildMultipart(
+            [
+              {
+                fieldName: "files",
+                fileName: "interrupted.png",
+                content: TINY_PNG,
+                mimeType: "image/png",
+              },
+            ],
+            boundary,
+          ),
+        });
+        expect(result.statusCode).toBe(500);
+        const [reserved] = await db.select().from(assetTable);
+        expect(reserved).toMatchObject({
+          retentionStatus: "reserved",
+          attachmentId: null,
+          expiresAt: null,
+        });
+        expect(await fs.readFile(stagingPath)).toEqual(TINY_PNG.subarray(0, 4));
+        expect(
+          (
+            await app.inject({
+              method: "GET",
+              url: "/assets",
+              headers: { cookie: authCookie },
+            })
+          ).json().meta.total,
+        ).toBe(0);
+        await new FileStorageService().deleteFile(reserved.storageKey);
+        await expect(fs.stat(stagingPath)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      } finally {
+        writeSpy.mockRestore();
+        updateSpy.mockRestore();
+      }
+    });
 
     it("PNG 업로드 → 201 + width/height 추출", async () => {
       const boundary = "testboundary";
@@ -1386,7 +1520,10 @@ describe("Asset Routes", () => {
       await fs.mkdir(uploadDir, { recursive: true });
       const filesBefore = await fs.readdir(uploadDir, { recursive: true });
       const uploadSpy = vi.spyOn(AssetService.prototype, "uploadAssets");
-      const saveSpy = vi.spyOn(FileStorageService.prototype, "saveFile");
+      const saveSpy = vi.spyOn(
+        FileStorageService.prototype,
+        "writePreparedFile",
+      );
 
       try {
         const res = await app.inject({

@@ -229,6 +229,10 @@ describe("CSRF Route Wiring", () => {
           headers: { origin },
         });
         expect(image.body).toBe(svg);
+        expect(image.headers["content-security-policy"]).toContain("sandbox;");
+        expect(image.headers["content-security-policy"]).not.toContain(
+          "allow-same-origin",
+        );
         expect(image.headers["cross-origin-resource-policy"]).toBe(
           mode === "production" ? "same-site" : "cross-origin",
         );

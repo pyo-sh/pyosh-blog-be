@@ -632,36 +632,85 @@ export class AssetService {
     buffered: BufferedFile,
     metadata: PreparedAssetUploadMetadata,
   ): Promise<UploadedAsset> {
-    // 1. 파일 저장 (크기/타입 검증 포함, 이미지 크기 추출)
-    const { storageKey, mimeType, sizeBytes, width, height } =
-      await this.fileStorage.saveFile(buffered);
+    const prepared = this.fileStorage.prepareFile(buffered);
+    // The reservation survives a process interruption before the write or atomic rename.
+    const [asset] = await this.db.transaction(async (tx) => {
+      const [category] = await tx
+        .select({ id: assetCategoryTable.id })
+        .from(assetCategoryTable)
+        .where(eq(assetCategoryTable.id, metadata.categoryId))
+        .for("update");
+      if (!category) throw HttpError.badRequest("Asset category not found.");
 
-    try {
-      // 2. DB 레코드 생성
-      const [asset] = await this.db
+      return await tx
         .insert(assetTable)
-        .values({
-          categoryId: metadata.categoryId,
-          displayName: metadata.displayName,
-          storageProvider: "local",
-          storageKey,
-          mimeType,
-          sizeBytes,
-          width: width ?? null,
-          height: height ?? null,
-        })
+        .values({ ...prepared, ...metadata, retentionStatus: "reserved" })
         .$returningId();
+    });
+    try {
+      return await this.db.transaction(async (tx) => {
+        const [reserved] = await tx
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, asset.id))
+          .for("update");
+        if (!reserved || reserved.retentionStatus !== "reserved")
+          throw HttpError.conflict(
+            "Asset upload reservation is no longer available.",
+          );
+        await this.fileStorage.writePreparedFile(
+          reserved.storageKey,
+          buffered.buffer,
+        );
+        const [category] = await tx
+          .select()
+          .from(assetCategoryTable)
+          .where(eq(assetCategoryTable.id, reserved.categoryId));
+        if (!category) throw HttpError.internal("Asset category not found.");
+        await tx
+          .update(assetTable)
+          .set({ retentionStatus: "permanent" })
+          .where(eq(assetTable.id, reserved.id));
 
-      // 3. 생성된 asset 조회 (전체 정보)
-      const createdAsset = await this.getAssetById(asset.id);
-
-      return createdAsset;
+        return this.toUploadedAsset(reserved, category);
+      });
     } catch (error) {
       try {
-        await this.fileStorage.deleteFile(storageKey);
+        // Claim only the unfinished reservation. A lost commit acknowledgement may already have finalized it.
+        const [claim] = await this.db
+          .update(assetTable)
+          .set({ retentionStatus: "deleting" })
+          .where(
+            and(
+              eq(assetTable.id, asset.id),
+              eq(assetTable.retentionStatus, "reserved"),
+            ),
+          );
+        if (claim.affectedRows) {
+          await this.fileStorage.deleteFile(prepared.storageKey);
+          await this.db
+            .delete(assetTable)
+            .where(
+              and(
+                eq(assetTable.id, asset.id),
+                eq(assetTable.retentionStatus, "deleting"),
+              ),
+            );
+        } else {
+          const [completed] = await this.db
+            .select({ id: assetTable.id })
+            .from(assetTable)
+            .where(
+              and(
+                eq(assetTable.id, asset.id),
+                eq(assetTable.retentionStatus, "permanent"),
+              ),
+            );
+          if (completed) return await this.getAssetById(completed.id);
+        }
       } catch (cleanupError) {
         console.error(
-          `Failed to clean up uploaded file after DB failure: ${storageKey}`,
+          `Failed to recover permanent upload reservation: ${prepared.storageKey}`,
           cleanupError,
         );
       }
