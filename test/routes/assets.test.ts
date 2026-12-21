@@ -252,8 +252,48 @@ describe("Asset Routes", () => {
         },
         payload,
       });
-      expect(result.statusCode).toBe(400);
+      expect(result.statusCode).toBe(413);
       expect(await db.select().from(assetTable)).toHaveLength(0);
+    });
+
+    it("limits temporary uploads to one metadata text field and rejects unexpected field names", async () => {
+      const metadata = JSON.stringify([{ attachmentId: randomUUID() }]);
+      const file = {
+        fieldName: "files",
+        fileName: "editor.png",
+        content: TINY_PNG,
+        mimeType: "image/png",
+      };
+      for (const [fields, status] of [
+        [[{ name: "unexpected", value: metadata }], 400],
+        [
+          [
+            { name: "metadata", value: metadata },
+            { name: "unexpected", value: "x".repeat(1024 * 1024) },
+          ],
+          413,
+        ],
+        [
+          [
+            { name: "metadata", value: metadata },
+            { name: "displayName", value: "shadow" },
+          ],
+          413,
+        ],
+      ] as const) {
+        const result = await app.inject({
+          method: "POST",
+          url: "/assets/upload/temporary",
+          headers: {
+            cookie: authCookie,
+            "content-type": `multipart/form-data; boundary=${boundary}`,
+          },
+          payload: buildMultipart([file], boundary, [...fields]),
+        });
+        expect(result.statusCode).toBe(status);
+      }
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+      expect((await upload(randomUUID())).statusCode).toBe(201);
     });
 
     it("returns static URL, stable expiration, and hides temporary assets from management", async () => {

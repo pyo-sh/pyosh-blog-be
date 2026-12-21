@@ -154,7 +154,7 @@ Response `204`: no content
 
 ### POST `/assets/upload/temporary`
 
-Admin session and CSRF token required. Send credentials and `X-CSRF-Token`; fetch the token using `GET /auth/csrf-token`. Use `multipart/form-data` with one `files` file part (maximum 10 MB) and one `metadata` text part containing a JSON array with exactly one object.
+Admin session and CSRF token required. Send credentials and `X-CSRF-Token`; fetch the token using `GET /auth/csrf-token`. Use `multipart/form-data` with one `files` file part (maximum 10 MB) and one `metadata` text part (maximum 1 MiB) containing a JSON array with exactly one object. Extra parts return 413 and unexpected field names or truncated metadata return 400.
 
 ```json
 [{"attachmentId":"f94c6984-9143-443b-8a77-cf757c005df9","displayName":"Hero image","categoryId":2}]

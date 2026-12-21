@@ -141,17 +141,22 @@ async function readUpload(
   let metadataParts = 0;
   let invalidMetadata = false;
   try {
-    for await (const part of request.parts({ limits: { files: maxFiles } })) {
+    const limits = strictField
+      ? { files: maxFiles, fields: 1, parts: 2 }
+      : { files: maxFiles };
+    for await (const part of request.parts({ limits })) {
       if (part.type === "file") {
         invalidField ||= strictField && part.fieldname !== "files";
         bufferedFiles.push(await FileStorageService.bufferFile(part));
       } else {
-        if (strictField && part.fieldname === "metadata") {
+        if (strictField) {
           metadataParts++;
           invalidMetadata ||=
+            part.fieldname !== "metadata" ||
             typeof part.value !== "string" ||
             part.valueTruncated ||
             part.fieldnameTruncated;
+          if (invalidMetadata) continue;
         }
         appendMultipartField(fields, part.fieldname, part.value);
       }
@@ -168,7 +173,7 @@ async function readUpload(
         error instanceof fastify.multipartErrors.PartsLimitError
       ) {
         throw HttpError.payloadTooLarge(
-          "Multipart field or part limit exceeded.",
+          "Temporary upload accepts at most one files part and one metadata part.",
         );
       }
       if (
@@ -195,12 +200,7 @@ async function readUpload(
 
 function parseTemporaryMetadata(fields: MultipartFieldMap) {
   const raw = fields.get("metadata");
-  if (
-    !raw ||
-    raw.length !== 1 ||
-    fields.has("displayName") ||
-    fields.has("categoryId")
-  ) {
+  if (!raw || raw.length !== 1) {
     throw HttpError.badRequest("Exactly one metadata array is required.");
   }
   let parsed: unknown;
