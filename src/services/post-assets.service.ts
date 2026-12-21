@@ -34,16 +34,16 @@ export async function syncPostAssets(
 ): Promise<void> {
   const refs = await extractAssetReferences(next);
   const oldRefs = previous ? await extractAssetReferences(previous) : [];
-  const oldKeys = new Set(
-    oldRefs.map((ref) => {
-      const destination = resolveAssetDestination(
-        ref.url,
-        env.ASSET_PUBLIC_BASES,
-      );
-
-      return destination.kind === "internal" ? destination.storageKey : ref.url;
-    }),
-  );
+  const oldKeys = new Set<string>();
+  const oldInvalidUrls = new Set<string>();
+  for (const ref of oldRefs) {
+    const destination = resolveAssetDestination(
+      ref.url,
+      env.ASSET_PUBLIC_BASES,
+    );
+    if (destination.kind === "internal") oldKeys.add(destination.storageKey);
+    else if (destination.kind === "invalid") oldInvalidUrls.add(ref.url);
+  }
   const resolved = refs.map((ref) => ({
     ref,
     destination: resolveAssetDestination(ref.url, env.ASSET_PUBLIC_BASES),
@@ -87,7 +87,8 @@ export async function syncPostAssets(
       continue;
     }
     if (destination.kind === "invalid") {
-      if (!oldKeys.has(ref.url)) invalid.push({ ...ref, reason: "invalid" });
+      if (!oldInvalidUrls.has(ref.url))
+        invalid.push({ ...ref, reason: "invalid" });
       continue;
     }
     const asset = assets.get(destination.storageKey);

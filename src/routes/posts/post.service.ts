@@ -23,6 +23,7 @@ import { postTagTable } from "@src/db/schema/post-tags";
 import { Post, postTable, NewPost } from "@src/db/schema/posts";
 import { statsDailyTable } from "@src/db/schema/stats";
 import { tagTable } from "@src/db/schema/tags";
+import { retryDeadlockedTransaction } from "@src/db/transaction-retry";
 import { HttpError } from "@src/errors/http-error";
 import {
   buildPublicReadablePostWhere,
@@ -261,7 +262,7 @@ export class PostService {
           ? await this.tagService.getOrCreateTags(input.tags)
           : [];
 
-      return await this.db.transaction(async (tx) => {
+      return await this.withPostTransaction(async (tx) => {
         // 1. status가 'published'이고 publishedAt이 없으면 자동 설정
         let publishedAt = input.publishedAt;
         if (input.status === "published" && !publishedAt) {
@@ -348,7 +349,7 @@ export class PostService {
           ? await this.tagService.getOrCreateTags(input.tags)
           : undefined;
 
-      return await this.db.transaction(async (tx) => {
+      return await this.withPostTransaction(async (tx) => {
         // 1. 게시글 존재 확인
         const existing = await tx
           .select()
@@ -1012,6 +1013,12 @@ export class PostService {
     }
 
     await run();
+  }
+
+  private withPostTransaction<T>(
+    run: (tx: MySql2Database<typeof schema>) => Promise<T>,
+  ): Promise<T> {
+    return retryDeadlockedTransaction(() => this.db.transaction(run));
   }
 
   /**

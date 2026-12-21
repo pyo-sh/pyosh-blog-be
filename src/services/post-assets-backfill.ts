@@ -22,6 +22,24 @@ export interface BackfillEvent {
     | "unavailable";
 }
 
+function diagnosticUrl(url: string, reason: BackfillEvent["reason"]): string {
+  // Private/draft/trash images can carry credentials or signed paths. External
+  // references need only a post/field/reason diagnostic, never their destination.
+  if (reason === "external") return "[external image]";
+  if (reason === "pending") return "[pending image]";
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+
+    return parsed.toString();
+  } catch {
+    return url.split(/[?#]/, 1)[0];
+  }
+}
+
 /** Run with old writers stopped. Each post commits independently, so retries are safe. */
 export async function backfillPostAssets(
   db: MySql2Database<typeof schema>,
@@ -92,7 +110,13 @@ export async function backfillPostAssets(
               reason = "missing";
             else expected.add(asset.id);
           }
-          if (reason) options.report?.({ postId: id, ...ref, reason });
+          if (reason)
+            options.report?.({
+              postId: id,
+              field: ref.field,
+              url: diagnosticUrl(ref.url, reason),
+              reason,
+            });
         }
         const current = await tx
           .select()

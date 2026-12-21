@@ -73,6 +73,11 @@ Executable HTTP fixtures live in `test/routes/post-assets.test.ts`.
    these locks. Check expiry again immediately before promotion.
 4. Lock/update the post's relationship rows after asset locks. Use differences;
    a thumbnail/body duplicate is one relationship.
+   Empty relationship ranges can still cause InnoDB gap-lock deadlocks when
+   distinct posts acquire their first attachments concurrently. Post create/update
+   retries the entire rolled-back transaction at most three times on
+   `ER_LOCK_DEADLOCK`, including nested Drizzle error causes; other failures are
+   returned immediately. Tag creation remains outside the retried transaction.
 5. Cleanup/manual deletion acquires asset IDs in the same ascending order, never
    a post row or pinned lock. Claim only eligible state under the lock; commit
    `deleting` before unlinking. A save that wins promotes to permanent and is no
@@ -100,6 +105,10 @@ JSON diagnostics distinguish `external`, `missing`, `ambiguous`, `invalid`,
 `pending` and `unavailable` references. Review these deployment logs for legacy
 exceptions; verification checks every resolvable, present permanent asset while
 leaving historical missing/external files untouched.
+External destinations and pending IDs are omitted from diagnostics; internal URL
+credentials, query strings and fragments are removed before reporting. Post IDs,
+fields and reasons identify the content requiring inspection without logging
+private signed image URLs.
 
 #130 and #132 must be released together after integration verification. Merging
 this PR does not publish a release or deploy. Deploy the server before enabling

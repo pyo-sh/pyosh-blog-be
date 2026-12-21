@@ -367,6 +367,27 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     ).toBe(contentMd);
   });
 
+  it("does not mistake a previous external relative URL for an existing internal storage key", async () => {
+    const old = await seedPost(categoryId, {
+      contentMd: "![](2026/12/missing.png)",
+    });
+    const result = await patch(old.id, {
+      contentMd: "![](/uploads/2026/12/missing.png)",
+    });
+    expect(result.statusCode).toBe(409);
+    expect(result.json().invalidReferences).toEqual([
+      {
+        field: "contentMd",
+        url: "/uploads/2026/12/missing.png",
+        reason: "missing",
+      },
+    ]);
+    expect(
+      (await db.select().from(postTable).where(eq(postTable.id, old.id)))[0]
+        .contentMd,
+    ).toBe(old.contentMd);
+  });
+
   it("rolls back promotion and relations on a later database failure, then reuses the uploaded URL", async () => {
     const a = await asset({
       retentionStatus: "temporary",
@@ -414,6 +435,57 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
       create({ thumbnailUrl: a.url }),
     ]);
     expect(results2.map((r) => r.statusCode)).toEqual([201, 201]);
+  });
+
+  it("saves the first attachments concurrently for distinct posts and distinct assets", async () => {
+    const first = (await create()).json().post;
+    const second = (await create()).json().post;
+    const a = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const b = await asset({
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+    const results = await Promise.all([
+      patch(first.id, { thumbnailUrl: a.url }),
+      patch(second.id, { thumbnailUrl: b.url }),
+    ]);
+    expect(results.map((result) => result.statusCode)).toEqual([200, 200]);
+    expect(await relations(first.id)).toEqual([a.id]);
+    expect(await relations(second.id)).toEqual([b.id]);
+  });
+
+  it("redacts external private destinations and internal query secrets from backfill diagnostics", async () => {
+    const post = await seedPost(categoryId, {
+      visibility: "private",
+      status: "draft",
+      contentMd:
+        "![](https://user:credential@private.test/signed-secret-path?token=query-secret#fragment-secret)",
+      thumbnailUrl:
+        "https://api.pyosh.com/uploads/missing.png?token=internal-secret#hash-secret",
+    });
+    const events: BackfillEvent[] = [];
+    await backfillPostAssets(db, { report: (event) => events.push(event) });
+    const diagnostic = JSON.stringify(events);
+    expect(diagnostic).not.toMatch(
+      /credential|signed-secret|query-secret|fragment-secret|internal-secret|hash-secret/,
+    );
+    expect(events).toContainEqual({
+      postId: post.id,
+      field: "contentMd",
+      url: "[external image]",
+      reason: "external",
+    });
+    expect(events).toContainEqual({
+      postId: post.id,
+      field: "thumbnailUrl",
+      url: "https://api.pyosh.com/uploads/missing.png",
+      reason: "missing",
+    });
   });
 
   it("rechecks a deletion claim with a current read even after a stale REPEATABLE READ snapshot", async () => {
