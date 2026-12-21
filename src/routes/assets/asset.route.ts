@@ -167,6 +167,12 @@ async function readUpload(
         `파일 수가 제한을 초과했습니다. 최대 ${maxFiles}개`,
       );
     }
+    if (
+      error instanceof Error &&
+      error.message === "Multipart: Boundary not found"
+    ) {
+      throw HttpError.badRequest("Multipart boundary is required.");
+    }
     if (strictField) {
       if (
         error instanceof fastify.multipartErrors.FieldsLimitError ||

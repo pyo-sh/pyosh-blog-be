@@ -189,6 +189,18 @@ describe("Asset Routes", () => {
       expect(await db.select().from(assetTable)).toHaveLength(0);
     });
 
+    it("rejects multipart requests missing the boundary", async () => {
+      const result = await app.inject({
+        method: "POST",
+        url: "/assets/upload/temporary",
+        headers: { cookie: authCookie, "content-type": "multipart/form-data" },
+        payload: "malformed multipart body",
+      });
+      expect(result.statusCode).toBe(400);
+      expect(result.json().message).toBe("Multipart boundary is required.");
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+    });
+
     it.each(["text/plain", "application/json"])(
       "rejects truncated %s metadata even when its retained prefix is valid JSON",
       async (contentType) => {
@@ -294,6 +306,32 @@ describe("Asset Routes", () => {
       }
       expect(await db.select().from(assetTable)).toHaveLength(0);
       expect((await upload(randomUUID())).statusCode).toBe(201);
+    });
+
+    it("bounds SVG nesting depth while allowing valid nested and sibling elements", async () => {
+      const svg = (groups: number) =>
+        Buffer.from(
+          `<s:svg xmlns:s="http://www.w3.org/2000/svg" width="1" height="1">${"<s:g>".repeat(groups)}<s:rect width="1" height="1"/>${"</s:g>".repeat(groups)}${'<s:rect width="1" height="1"/>'.repeat(200)}</s:svg>`,
+        );
+      for (const groups of [127, 10000]) {
+        expect(
+          (
+            await upload(randomUUID(), {
+              mimeType: "image/svg+xml",
+              content: svg(groups),
+            })
+          ).statusCode,
+        ).toBe(400);
+      }
+      expect(await db.select().from(assetTable)).toHaveLength(0);
+      expect(
+        (
+          await upload(randomUUID(), {
+            mimeType: "image/svg+xml",
+            content: svg(126),
+          })
+        ).statusCode,
+      ).toBe(201);
     });
 
     it("rejects namespaced active SVG content and serves safe SVG under a sandbox policy", async () => {

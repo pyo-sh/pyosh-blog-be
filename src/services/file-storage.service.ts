@@ -52,6 +52,7 @@ function validateWebP(buffer: Buffer): boolean {
 }
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const MAX_SVG_DEPTH = 128;
 const SVG_ELEMENTS = new Set([
   "svg",
   "g",
@@ -111,8 +112,17 @@ function validateSvg(buffer: Buffer): boolean {
     const parser = new SaxesParser({ xmlns: true });
     let valid = true;
     let rootSeen = false;
-    parser.on("error", () => {
-      valid = false;
+    let depth = 0;
+    parser.on("error", (error) => {
+      throw error;
+    });
+    // opentagstart fires before namespace resolution, whose cost grows with depth.
+    parser.on("opentagstart", () => {
+      depth++;
+      if (depth > MAX_SVG_DEPTH) throw new Error("SVG nesting limit exceeded.");
+    });
+    parser.on("closetag", () => {
+      depth--;
     });
     parser.on("doctype", () => {
       valid = false;
