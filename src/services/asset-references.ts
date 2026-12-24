@@ -40,13 +40,18 @@ export async function extractAssetReferences(input: {
   const parser = await (parserPromise ??= loadParser());
   const tree = parser.parse(input.contentMd);
   const definitions = new Map<string, string>();
-  const nodes: MarkdownNode[] = [];
+  const footnotes = new Map<string, MarkdownNode>();
   const stack = [tree];
   while (stack.length) {
     const node = stack.pop()!;
-    nodes.push(node);
-    if (node.type === "definition" && !definitions.has(node.identifier!)) {
-      definitions.set(node.identifier!, node.url!);
+    const identifier = node.identifier?.toUpperCase();
+    // Definition lookup is document-wide and first-wins, including definitions
+    // inside unused footnotes, matching remark-rehype's renderer state.
+    if (node.type === "definition" && !definitions.has(identifier!)) {
+      definitions.set(identifier!, node.url!);
+    }
+    if (node.type === "footnoteDefinition" && !footnotes.has(identifier!)) {
+      footnotes.set(identifier!, node);
     }
     // Image descriptions contribute alt text, never additional rendered images.
     if (
@@ -59,15 +64,43 @@ export async function extractAssetReferences(input: {
     }
   }
   const references = new Map<string, AssetReference>();
-  for (const node of nodes) {
-    const url =
-      node.type === "image"
-        ? node.url
-        : node.type === "imageReference"
-          ? definitions.get(node.identifier!)
-          : undefined;
-    if (url !== undefined)
-      references.set(`contentMd:${url}`, { field: "contentMd", url });
+  const reachedFootnotes = new Set<string>();
+  const footnoteQueue: MarkdownNode[] = [];
+  const collectRendered = (root: MarkdownNode) => {
+    const visible = [root];
+    while (visible.length) {
+      const node = visible.pop()!;
+      if (node.type === "footnoteDefinition") continue;
+      if (node.type === "footnoteReference") {
+        const identifier = node.identifier!.toUpperCase();
+        if (!reachedFootnotes.has(identifier)) {
+          reachedFootnotes.add(identifier);
+          const definition = footnotes.get(identifier);
+          if (definition) footnoteQueue.push(definition);
+        }
+        continue;
+      }
+      if (node.type === "image" || node.type === "imageReference") {
+        const url =
+          node.type === "image"
+            ? node.url
+            : definitions.get(node.identifier!.toUpperCase());
+        if (url !== undefined)
+          references.set(`contentMd:${url}`, { field: "contentMd", url });
+        continue;
+      }
+      if (node.children) {
+        for (let index = node.children.length - 1; index >= 0; index--)
+          visible.push(node.children[index]);
+      }
+    }
+  };
+  collectRendered(tree);
+  // Footnotes render after the main document. Newly discovered nested references
+  // append to this queue; reachedFootnotes bounds cycles and repeated calls.
+  for (let index = 0; index < footnoteQueue.length; index++) {
+    for (const child of footnoteQueue[index].children ?? [])
+      collectRendered(child);
   }
   if (input.thumbnailUrl)
     references.set(`thumbnailUrl:${input.thumbnailUrl}`, {

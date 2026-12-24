@@ -45,6 +45,39 @@ describe("Markdown asset references", () => {
     ]);
   });
 
+  it("ignores images in unused footnotes, including unreachable reference cycles", async () => {
+    const contentMd =
+      "Only prose.\n\n[^a]: ![](pending-upload:unused) and [^b]\n\n[^b]: ![](/uploads/missing.png) and [^a]";
+    expect(await extractAssetReferences({ contentMd })).toEqual([]);
+  });
+
+  it("extracts images only from reachable footnotes, bounding nested calls and cycles", async () => {
+    const contentMd =
+      "Main ![](/uploads/main.png) note[^A] and again[^a]\n\n[^a]: ![](/uploads/a.png) and nested[^b]\n\n[^b]: ![](/uploads/b.png) and cycle[^a]\n\n[^unused]: ![](pending-upload:unused)";
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "/uploads/main.png" },
+      { field: "contentMd", url: "/uploads/a.png" },
+      { field: "contentMd", url: "/uploads/b.png" },
+    ]);
+  });
+
+  it("keeps ordinary image definitions inside an unused footnote available to rendered images", async () => {
+    const contentMd =
+      "![visible][image]\n\n[^unused]: not called\n\n    [image]: /uploads/from-definition.png";
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "/uploads/from-definition.png" },
+    ]);
+  });
+
+  it("uses the first footnote definition and ignores footnote calls in image alt text", async () => {
+    const contentMd =
+      "![description [^alt]](https://example.com/outer.png) Used[^note]\n\n[^note]: ![](/uploads/first.png)\n\n[^note]: ![](pending-upload:duplicate)\n\n[^alt]: ![](pending-upload:alt-only)";
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "https://example.com/outer.png" },
+      { field: "contentMd", url: "/uploads/first.png" },
+    ]);
+  });
+
   it.each([
     ["/uploads/2026/a%20b.png?size=2#image", "internal"],
     ["/uploads/2026/a%28b%29.png?size=2#image", "internal"],

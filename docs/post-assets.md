@@ -37,6 +37,12 @@ The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
   `pending-upload:` images always fail, including in historical posts.
   Images nested inside an image description are alt text in the Markdown AST;
   only the outer image contributes a rendered destination.
+  GFM footnote images count only when their definition is reachable from a
+  rendered footnote call. Nested calls are followed once per identifier, including
+  cycles; unused definitions cannot promote assets or cause reference errors.
+  Ordinary image definitions remain document-wide, including inside unused
+  footnotes, with first-wins case-insensitive lookup matching the
+  [renderer state](https://github.com/syntax-tree/mdast-util-to-hast/blob/main/lib/state.js).
 - Temporary assets require `request.admin.id === uploadAdminId`, a completed
   upload, a present file, and an unexpired 72-hour upload window. Permanent assets
   are shared by all authenticated administrators. Client ID arrays are ignored.
@@ -49,6 +55,10 @@ The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
 
 The shared error handler and Zod response schema preserve the following fields.
 Clients should use `code` and `invalidReferences`, without parsing the message.
+The shared thumbnail input schema trims URLs and limits them to 500 characters,
+matching the database column. Oversized values receive the existing generic
+validation 400 before any post write; structured asset errors apply after schema
+validation.
 
 ```json
 {

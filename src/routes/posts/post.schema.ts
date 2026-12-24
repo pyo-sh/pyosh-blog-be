@@ -30,6 +30,7 @@ const BooleanQueryParam = z
 const ThumbnailUrlInputSchema = z
   .string()
   .trim()
+  .max(500)
   .nullable()
   .transform((value) => (value === "" ? null : value))
   .refine((value) => value === null || isAllowedThumbnailUrl(value), {

@@ -582,6 +582,123 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     },
   );
 
+  it.each(["POST", "PATCH"] as const)(
+    "%s rejects oversized thumbnail URLs before database writes",
+    async (method) => {
+      const original =
+        method === "PATCH" ? await seedPost(categoryId) : undefined;
+      const before = await db.select().from(postTable);
+      for (const prefix of [
+        "/uploads/",
+        "pending-upload:",
+        "https://example.com/",
+      ]) {
+        const payload = {
+          thumbnailUrl: prefix + "a".repeat(501),
+          tags: ["not-created"],
+        };
+        const response = await (original
+          ? patch(original.id, payload)
+          : create(payload));
+        expect(response.statusCode, response.body).toBe(400);
+        expect(await db.select().from(postTable)).toEqual(before);
+        expect(await db.select().from(tagTable)).toEqual([]);
+        expect(await db.select().from(postAssetTable)).toEqual([]);
+      }
+    },
+  );
+
+  it("accepts a trimmed 500-character thumbnail URL on create and patch", async () => {
+    const prefix = "https://example.com/";
+    const thumbnailUrl = prefix + "a".repeat(500 - prefix.length);
+    const response = await create({ thumbnailUrl: ` ${thumbnailUrl} ` });
+    expect(response.statusCode, response.body).toBe(201);
+    expect(response.json().post.thumbnailUrl).toBe(thumbnailUrl);
+    const patched = await patch(response.json().post.id, { thumbnailUrl });
+    expect(patched.statusCode, patched.body).toBe(200);
+    expect(patched.json().post.thumbnailUrl).toBe(thumbnailUrl);
+  });
+
+  it("promotes only rendered footnote images and keeps unused footnote uploads temporary", async () => {
+    const retention = {
+      retentionStatus: "temporary",
+      uploadAdminId: adminId,
+      expiresAt: new Date(Date.now() + 3600_000),
+    } as const;
+    const used = await asset(retention);
+    const nested = await asset(retention);
+    const unused = await asset(retention);
+    const definitions = `\n\n[^used]: ![](${used.url}) and nested[^nested]\n\n[^nested]: ![](${nested.url}) and cycle[^used]\n\n[^unused]: ![](${unused.url}) ![](pending-upload:ignored)`;
+    const contentMd = `Main[^used]${definitions}`;
+    const response = await create({ contentMd });
+    expect(response.statusCode, response.body).toBe(201);
+    const post = response.json().post;
+    expect(post.contentMd).toBe(contentMd);
+    expect(await relations(post.id)).toEqual([used.id, nested.id]);
+    expect(
+      (
+        await db.select().from(assetTable).where(eq(assetTable.id, unused.id))
+      )[0].retentionStatus,
+    ).toBe("temporary");
+    expect(
+      (await db.select().from(assetTable).where(eq(assetTable.id, used.id)))[0]
+        .retentionStatus,
+    ).toBe("permanent");
+    expect(
+      (
+        await db.select().from(assetTable).where(eq(assetTable.id, nested.id))
+      )[0].retentionStatus,
+    ).toBe("permanent");
+    expect(
+      (await patch(post.id, { contentMd: `No calls${definitions}` }))
+        .statusCode,
+    ).toBe(200);
+    expect(await relations(post.id)).toEqual([]);
+    expect(
+      (await db.select().from(assetTable).where(eq(assetTable.id, used.id)))[0]
+        .retentionStatus,
+    ).toBe("permanent");
+  });
+
+  it("rejects newly activated missing and pending footnote images without changing old content", async () => {
+    const definitions =
+      "\n\n[^lost]: ![](/uploads/lost-footnote.png)\n\n[^pending]: ![](pending-upload:active)";
+    const original = await seedPost(categoryId, {
+      contentMd: `No calls${definitions}`,
+    });
+    expect(
+      (await patch(original.id, { title: "metadata only" })).statusCode,
+    ).toBe(200);
+    const missing = await patch(original.id, {
+      contentMd: `Use[^lost]${definitions}`,
+    });
+    expect(missing.statusCode, missing.body).toBe(409);
+    expect(missing.json().invalidReferences).toEqual([
+      {
+        field: "contentMd",
+        url: "/uploads/lost-footnote.png",
+        reason: "missing",
+      },
+    ]);
+    const pending = await patch(original.id, {
+      contentMd: `Use[^pending]${definitions}`,
+    });
+    expect(pending.statusCode, pending.body).toBe(400);
+    expect(pending.json().invalidReferences).toEqual([
+      {
+        field: "contentMd",
+        url: "pending-upload:active",
+        reason: "pending",
+        placeholderId: "active",
+      },
+    ]);
+    expect(
+      (
+        await db.select().from(postTable).where(eq(postTable.id, original.id))
+      )[0].contentMd,
+    ).toBe(original.contentMd);
+  });
+
   it("rolls back promotion and relations on a later database failure, then reuses the uploaded URL", async () => {
     const a = await asset({
       retentionStatus: "temporary",
