@@ -569,6 +569,55 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     );
   });
 
+  it("resolves unique slugs for concurrent same-title posts sharing one asset", async () => {
+    const a = await asset();
+    const results = await Promise.all([
+      create({ title: "Concurrent shared slug", thumbnailUrl: a.url }),
+      create({ title: "Concurrent shared slug", thumbnailUrl: a.url }),
+    ]);
+    for (const result of results)
+      expect(result.statusCode, result.body).toBe(201);
+    const posts = results.map((result) => result.json().post);
+    expect(new Set(posts.map((post) => post.slug)).size).toBe(2);
+    expect(posts.map((post) => post.slug)).toContain("concurrent-shared-slug");
+    const fallback = posts.find(
+      (post) => post.slug !== "concurrent-shared-slug",
+    )!;
+    expect(fallback.slug).toBe(String(fallback.id));
+    for (const post of posts) expect(await relations(post.id)).toEqual([a.id]);
+  });
+
+  it("checks preferred and fallback slug collisions with current reads after an old snapshot", async () => {
+    const a = await asset();
+    await db.transaction(async (tx) => {
+      await tx.select().from(assetTable);
+      const first = await create({
+        title: "Snapshot slug",
+        thumbnailUrl: a.url,
+      });
+      expect(first.statusCode).toBe(201);
+      const service = new PostService(tx, new TagService(db));
+      const next = await service.createPost(
+        { title: "Snapshot slug", categoryId, contentMd: `![](${a.url})` },
+        adminId,
+      );
+      expect(next.slug).toBe(String(next.id));
+    });
+    await db.transaction(async (tx) => {
+      await tx.select().from(assetTable);
+      // Two committed posts exist above. The competitor takes ID 3 and slug 4;
+      // the new post gets ID 4 but must see the competing numeric fallback.
+      await seedPost(categoryId, { slug: "4" });
+      const service = new PostService(tx, new TagService(db));
+      const next = await service.createPost(
+        { title: "!!!", categoryId, contentMd: `![](${a.url})` },
+        adminId,
+      );
+      expect(next.id).toBe(4);
+      expect(next.slug).toBe("4-2");
+    });
+  });
+
   it("ignores query and fragment backslashes when identifying a valid internal thumbnail", async () => {
     const a = await asset();
     for (const suffix of ["?path=a\\b", "#path=a\\b", "?x=a\\b#y=c\\d"]) {

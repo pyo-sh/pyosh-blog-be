@@ -1142,7 +1142,8 @@ export class PostService {
       .select({ id: postTable.id })
       .from(postTable)
       .where(eq(postTable.slug, preferredSlug))
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing.length === 0 || existing[0]?.id === excludeId) {
       return preferredSlug;
@@ -1163,7 +1164,8 @@ export class PostService {
         .select({ id: postTable.id })
         .from(postTable)
         .where(eq(postTable.slug, checkSlug))
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (existing.length === 0) {
         return false;

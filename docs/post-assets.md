@@ -86,7 +86,9 @@ Executable HTTP fixtures live in `test/routes/post-assets.test.ts`.
    returned immediately. Post saves create/repair tags after asset validation in
    the same retried transaction. Tag identity/slug lookups and the response's tag
    join use current reads to preserve visibility when another transaction creates
-   a tag after the candidate snapshot. Standalone TagService calls retain their
+   a tag after the candidate snapshot. Preferred/fallback post slug lookups also
+   use current reads, so a concurrent same-title save cannot choose a slug hidden
+   by that earlier snapshot. Standalone TagService calls retain their
    own transaction boundary.
 5. Cleanup/manual deletion acquires asset IDs in the same ascending order, never
    a post row or pinned lock. Claim only eligible state under the lock; commit
@@ -104,7 +106,8 @@ migrations, backfill and a full verification pass before starting the listener.
 A failure exits the entrypoint without admitting write traffic. Stop every other
 writer/replica too if deploying outside this single-service topology; do not
 perform a rolling deployment across the final backfill boundary.
-Compose checks the local `/health` endpoint and deploy uses `up --wait` with a
+Compose checks the local `/health/ready` endpoint, including database connectivity,
+and deploy uses `up --wait` with a
 bounded `DEPLOY_WAIT_TIMEOUT` (default 600 seconds). Image pruning and the success
 message happen only after readiness. Failed or repeatedly restarting bootstrap
 containers make deployment exit unsuccessfully; inspect their logs and fix the
