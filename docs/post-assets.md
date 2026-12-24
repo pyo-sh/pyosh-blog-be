@@ -83,7 +83,11 @@ Executable HTTP fixtures live in `test/routes/post-assets.test.ts`.
    distinct posts acquire their first attachments concurrently. Post create/update
    retries the entire rolled-back transaction at most three times on
    `ER_LOCK_DEADLOCK`, including nested Drizzle error causes; other failures are
-   returned immediately. Tag creation remains outside the retried transaction.
+   returned immediately. Post saves create/repair tags after asset validation in
+   the same retried transaction. Tag identity/slug lookups and the response's tag
+   join use current reads to preserve visibility when another transaction creates
+   a tag after the candidate snapshot. Standalone TagService calls retain their
+   own transaction boundary.
 5. Cleanup/manual deletion acquires asset IDs in the same ascending order, never
    a post row or pinned lock. Claim only eligible state under the lock; commit
    `deleting` before unlinking. A save that wins promotes to permanent and is no

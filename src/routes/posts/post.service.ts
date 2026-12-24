@@ -256,12 +256,6 @@ export class PostService {
     adminId?: number,
   ): Promise<PostDetail> {
     const runCreate = async () => {
-      // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
-      const tagIds: number[] =
-        input.tags && input.tags.length > 0
-          ? await this.tagService.getOrCreateTags(input.tags)
-          : [];
-
       return await this.withPostTransaction(async (tx) => {
         // 1. status가 'published'이고 publishedAt이 없으면 자동 설정
         let publishedAt = input.publishedAt;
@@ -294,6 +288,9 @@ export class PostService {
         const postId = Number(result.insertId);
 
         await syncPostAssets(tx, postId, newPost, undefined, adminId);
+        const tagIds = input.tags?.length
+          ? await this.tagService.getOrCreateTags(input.tags, tx)
+          : [];
 
         const resolvedSlug = await this.resolvePostSlug(
           tx,
@@ -343,12 +340,6 @@ export class PostService {
     adminId?: number,
   ): Promise<PostDetail> {
     const runUpdate = async () => {
-      // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
-      const newTagIds: number[] | undefined =
-        input.tags !== undefined
-          ? await this.tagService.getOrCreateTags(input.tags)
-          : undefined;
-
       return await this.withPostTransaction(async (tx) => {
         // 1. 게시글 존재 확인
         const existing = await tx
@@ -377,6 +368,10 @@ export class PostService {
           existing[0],
           adminId,
         );
+        const newTagIds =
+          input.tags !== undefined
+            ? await this.tagService.getOrCreateTags(input.tags, tx)
+            : undefined;
         const nextSummary =
           input.summary !== undefined ? input.summary : existing[0].summary;
         const nextPublishedAt =
@@ -1326,7 +1321,8 @@ export class PostService {
         .select({ id: tagTable.id, name: tagTable.name, slug: tagTable.slug })
         .from(postTagTable)
         .innerJoin(tagTable, eq(postTagTable.tagId, tagTable.id))
-        .where(eq(postTagTable.postId, post.id));
+        .where(eq(postTagTable.postId, post.id))
+        .for("share");
       const [pageviewRow] = await tx
         .select({
           total: sql<number>`COALESCE(SUM(${statsDailyTable.pageviews}), 0)`,
@@ -1362,7 +1358,8 @@ export class PostService {
       .select({ id: tagTable.id, name: tagTable.name, slug: tagTable.slug })
       .from(postTagTable)
       .innerJoin(tagTable, eq(postTagTable.tagId, tagTable.id))
-      .where(eq(postTagTable.postId, post.id));
+      .where(eq(postTagTable.postId, post.id))
+      .for("share");
     const [pageviewRow] = await tx
       .select({
         total: sql<number>`COALESCE(SUM(${statsDailyTable.pageviews}), 0)`,

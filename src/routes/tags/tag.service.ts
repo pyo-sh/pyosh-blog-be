@@ -29,7 +29,10 @@ import {
 export type PublicTagWithCount = z.infer<typeof TagWithPostCountSchema>;
 
 export class TagService {
-  constructor(private readonly db: MySql2Database<typeof schema>) {}
+  constructor(
+    private readonly db: MySql2Database<typeof schema>,
+    private readonly transactionBound = false,
+  ) {}
 
   /**
    * 태그 이름으로 조회 또는 생성
@@ -37,7 +40,12 @@ export class TagService {
    * - 새 태그는 자동 생성
    * - Phase 5 Posts 모듈에서 사용
    */
-  async getOrCreateTags(names: string[]): Promise<number[]> {
+  async getOrCreateTags(
+    names: string[],
+    transaction?: MySql2Database<typeof schema>,
+  ): Promise<number[]> {
+    if (transaction)
+      return new TagService(transaction, true).getOrCreateTags(names);
     if (names.length === 0) {
       return [];
     }
@@ -52,7 +60,8 @@ export class TagService {
     const existingTags = await this.db
       .select()
       .from(tagTable)
-      .where(inArray(tagTable.name, normalizedNames));
+      .where(inArray(tagTable.name, normalizedNames))
+      .for("update");
 
     const repairedExistingTags = await this.repairLegacyTags(existingTags);
 
@@ -63,7 +72,7 @@ export class TagService {
     // 4. 새 태그 일괄 생성
     if (newNames.length > 0) {
       const createdTags: Tag[] = [];
-      for (const name of newNames) {
+      for (const name of [...newNames].sort()) {
         createdTags.push(await this.createTag(name));
       }
 
@@ -142,6 +151,12 @@ export class TagService {
     return result.affectedRows;
   }
 
+  private withTagTransaction<T>(
+    run: (tx: MySql2Database<typeof schema>) => Promise<T>,
+  ): Promise<T> {
+    return this.transactionBound ? run(this.db) : this.db.transaction(run);
+  }
+
   /**
    * 태그 이름 정규화
    * - trim + lowercase
@@ -176,7 +191,8 @@ export class TagService {
       .select()
       .from(tagTable)
       .where(eq(tagTable.name, name))
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing) {
       return needsLegacySlugRepair(existing.slug)
@@ -185,7 +201,7 @@ export class TagService {
     }
 
     try {
-      return await this.db.transaction(async (tx) => {
+      return await this.withTagTransaction(async (tx) => {
         const newTag: NewTag = {
           name,
           slug: this.buildPendingSlug(),
@@ -199,7 +215,8 @@ export class TagService {
           .select()
           .from(tagTable)
           .where(eq(tagTable.id, tagId))
-          .limit(1);
+          .limit(1)
+          .for("update");
 
         if (!tag) {
           throw HttpError.internal("Failed to create tag.");
@@ -213,7 +230,8 @@ export class TagService {
           .select()
           .from(tagTable)
           .where(eq(tagTable.name, name))
-          .limit(1);
+          .limit(1)
+          .for("update");
 
         if (existingTag) {
           return needsLegacySlugRepair(existingTag.slug)
@@ -227,14 +245,15 @@ export class TagService {
   }
 
   private async repairTagSlug(id: number, name: string): Promise<Tag> {
-    return await this.db.transaction(async (tx) => {
+    return await this.withTagTransaction(async (tx) => {
       await this.finalizeTagSlug(tx, id, name, id);
 
       const [updated] = await tx
         .select()
         .from(tagTable)
         .where(eq(tagTable.id, id))
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (!updated) {
         throw HttpError.internal("Failed to repair tag slug.");
@@ -264,7 +283,8 @@ export class TagService {
       .select({ id: tagTable.id })
       .from(tagTable)
       .where(eq(tagTable.slug, preferredSlug))
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing.length === 0 || existing[0]?.id === excludeId) {
       return preferredSlug;
@@ -285,7 +305,8 @@ export class TagService {
         .select({ id: tagTable.id })
         .from(tagTable)
         .where(eq(tagTable.slug, checkSlug))
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (existing.length === 0) {
         return false;
@@ -326,12 +347,13 @@ export class TagService {
     throw HttpError.internal("Failed to finalize tag slug.");
   }
 
-  private isDuplicateEntry(error: unknown): error is { code: string } {
+  private isDuplicateEntry(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const { code, cause } = error as { code?: string; cause?: unknown };
+
     return (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      (error as { code?: string }).code === "ER_DUP_ENTRY"
+      code === "ER_DUP_ENTRY" ||
+      (cause !== undefined && this.isDuplicateEntry(cause))
     );
   }
 }

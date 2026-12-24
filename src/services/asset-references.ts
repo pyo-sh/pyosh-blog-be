@@ -81,9 +81,10 @@ export type AssetDestination =
 
 /** Explicit public bases, never inferred from CLIENT_URL or the RSS BASE_URL. */
 export function resolveAssetDestination(
-  url: string,
+  destinationUrl: string,
   publicBases: readonly string[] = [],
 ): AssetDestination {
+  const url = destinationUrl.split(/[?#]/, 1)[0];
   const browserInput = url
     .replace(/[\t\r\n]/g, "")
     .trim()

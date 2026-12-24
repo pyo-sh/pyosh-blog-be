@@ -26,6 +26,7 @@ import {
   assetTable,
   postAssetTable,
   postTable,
+  tagTable,
   type NewAsset,
 } from "@src/db/schema";
 import { PostService } from "@src/routes/posts/post.service";
@@ -471,7 +472,12 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
       .mockRejectedValueOnce(new Error("read failed"));
     await expect(
       service.createPost(
-        { title: "rollback", categoryId, contentMd: `![](${a.url})` },
+        {
+          title: "rollback",
+          categoryId,
+          contentMd: `![](${a.url})`,
+          tags: ["rollback-tag"],
+        },
         adminId,
       ),
     ).rejects.toThrow("read failed");
@@ -481,7 +487,96 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     expect(await db.select().from(postTable)).toEqual([]);
     expect(await db.select().from(postAssetTable)).toEqual([]);
     spy.mockRestore();
+    expect(await db.select().from(tagTable)).toEqual([]);
     expect((await create({ thumbnailUrl: a.url })).statusCode).toBe(201);
+  });
+
+  it.each(["POST", "PATCH"] as const)(
+    "%s rejects invalid asset references without creating new tags",
+    async (method) => {
+      const post = (await create({ tags: ["existing"] })).json().post;
+      const before = await db.select().from(tagTable);
+      const expired = await asset({
+        retentionStatus: "temporary",
+        uploadAdminId: adminId,
+        expiresAt: new Date(Date.now() - 1000),
+      });
+      for (const [url, status] of [
+        ["pending-upload:tagged", 400],
+        [expired.url, 409],
+      ] as const) {
+        const payload = { contentMd: `![](${url})`, tags: ["must-not-exist"] };
+        const response = await (method === "POST"
+          ? create(payload)
+          : patch(post.id, payload));
+        expect(response.statusCode, response.body).toBe(status);
+        expect(await db.select().from(tagTable)).toEqual(before);
+        expect(await db.select().from(postTable)).toHaveLength(1);
+      }
+      expect(
+        (
+          await app.inject({
+            method: "GET",
+            url: `/admin/posts/${post.id}`,
+            headers: { cookie },
+          })
+        ).json().post.tags[0].name,
+      ).toBe("existing");
+    },
+  );
+
+  it("returns a concurrently created tag even when the post transaction already has an older snapshot", async () => {
+    const post = await seedPost(categoryId);
+    await db.transaction(async (tx) => {
+      await tx.select().from(assetTable);
+      await new TagService(db).getOrCreateTags(["arrived-after-snapshot"]);
+      const service = new PostService(tx, new TagService(db));
+      const result = await service.updatePost(
+        post.id,
+        { tags: ["arrived-after-snapshot", "created-in-save"] },
+        adminId,
+      );
+      expect(result.tags.map((tag) => tag.name).sort()).toEqual([
+        "arrived-after-snapshot",
+        "created-in-save",
+      ]);
+    });
+  });
+
+  it("atomically creates shared tags during concurrent saves of distinct posts", async () => {
+    const a = await asset();
+    const b = await asset();
+    const responses = await Promise.all([
+      create({
+        title: "Atomic tag A",
+        thumbnailUrl: a.url,
+        tags: ["atomic shared"],
+      }),
+      create({
+        title: "Atomic tag B",
+        thumbnailUrl: b.url,
+        tags: ["atomic shared"],
+      }),
+    ]);
+    for (const response of responses) {
+      expect(response.statusCode, response.body).toBe(201);
+      expect(response.json().post.tags).toHaveLength(1);
+      expect(response.json().post.tags[0].name).toBe("atomic shared");
+    }
+    expect(await db.select().from(tagTable)).toHaveLength(1);
+    expect(responses[0].json().post.tags[0].id).toBe(
+      responses[1].json().post.tags[0].id,
+    );
+  });
+
+  it("ignores query and fragment backslashes when identifying a valid internal thumbnail", async () => {
+    const a = await asset();
+    for (const suffix of ["?path=a\\b", "#path=a\\b", "?x=a\\b#y=c\\d"]) {
+      const result = await create({ thumbnailUrl: a.url + suffix });
+      expect(result.statusCode, result.body).toBe(201);
+      expect(await relations(result.json().post.id)).toEqual([a.id]);
+      expect(result.json().post.thumbnailUrl).toBe(a.url + suffix);
+    }
   });
 
   it("merges simultaneous partial PATCHes against the locked latest post and serializes shared promotion", async () => {
