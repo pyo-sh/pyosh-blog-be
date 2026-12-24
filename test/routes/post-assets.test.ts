@@ -457,6 +457,131 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     ).toBe(old.contentMd);
   });
 
+  it.each([
+    [
+      "contentMd",
+      "thumbnailUrl",
+      "/uploads/lost-cross-field.png",
+      409,
+      "missing",
+    ],
+    [
+      "thumbnailUrl",
+      "contentMd",
+      "/uploads/lost-cross-field.png",
+      409,
+      "missing",
+    ],
+    [
+      "contentMd",
+      "thumbnailUrl",
+      "/uploads/%2e%2e/invalid.png",
+      400,
+      "invalid",
+    ],
+    [
+      "thumbnailUrl",
+      "contentMd",
+      "/uploads/%2e%2e/invalid.png",
+      400,
+      "invalid",
+    ],
+  ] as const)(
+    "keeps old %s exceptions scoped when adding %s",
+    async (oldField, newField, url, statusCode, reason) => {
+      const original = await seedPost(categoryId, {
+        contentMd: oldField === "contentMd" ? `![](${url})` : "original body",
+        thumbnailUrl: oldField === "thumbnailUrl" ? url : null,
+      });
+      expect(
+        (await patch(original.id, { title: "metadata remains editable" }))
+          .statusCode,
+      ).toBe(200);
+      const before = (
+        await db.select().from(postTable).where(eq(postTable.id, original.id))
+      )[0];
+      const response = await patch(original.id, {
+        title: "must roll back",
+        [newField]: newField === "contentMd" ? `![](${url})` : url,
+      });
+      expect(response.statusCode, response.body).toBe(statusCode);
+      expect(response.json().invalidReferences).toEqual([
+        { field: newField, url, reason },
+      ]);
+      expect(
+        (
+          await db.select().from(postTable).where(eq(postTable.id, original.id))
+        )[0],
+      ).toEqual(before);
+      expect(await relations(original.id)).toEqual([]);
+    },
+  );
+
+  it.each(["contentMd", "thumbnailUrl"] as const)(
+    "preserves old missing %s destinations through canonical URL conversion",
+    async (field) => {
+      const oldUrl =
+        "https://api.pyosh.com/uploads/lost-canonical.png?old=true#old";
+      const newUrl = "/uploads/lost-canonical.png?new=true#new";
+      const original = await seedPost(categoryId, {
+        contentMd: field === "contentMd" ? `![old](${oldUrl})` : "body",
+        thumbnailUrl: field === "thumbnailUrl" ? oldUrl : null,
+      });
+      const response = await patch(original.id, {
+        [field]: field === "contentMd" ? `![new alt](${newUrl})` : newUrl,
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json().post[field]).toBe(
+        field === "contentMd" ? `![new alt](${newUrl})` : newUrl,
+      );
+    },
+  );
+
+  it("allows unchanged broken destinations in both fields and explicit thumbnail removal", async () => {
+    const url = "/uploads/already-lost-in-both.png";
+    const contentMd = `![](${url})`;
+    const original = await seedPost(categoryId, {
+      contentMd,
+      thumbnailUrl: url,
+    });
+    expect((await patch(original.id, { title: "title only" })).statusCode).toBe(
+      200,
+    );
+    expect(
+      (await patch(original.id, { contentMd, thumbnailUrl: url })).statusCode,
+    ).toBe(200);
+    const removed = await patch(original.id, { thumbnailUrl: null });
+    expect(removed.statusCode, removed.body).toBe(200);
+    expect(removed.json().post).toMatchObject({
+      contentMd,
+      thumbnailUrl: null,
+    });
+  });
+
+  it.each(["inline", "reference"] as const)(
+    "does not validate or promote an image inside %s image alt text",
+    async (syntax) => {
+      const inner = await asset({
+        retentionStatus: "temporary",
+        uploadAdminId: adminId,
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      const contentMd =
+        syntax === "inline"
+          ? `![![inner](${inner.url})](https://example.com/outer.png)`
+          : `![![inner][i]][o]\n\n[i]: ${inner.url}\n[o]: https://example.com/outer.png`;
+      const response = await create({ contentMd });
+      expect(response.statusCode, response.body).toBe(201);
+      expect(response.json().post.contentMd).toBe(contentMd);
+      expect(await relations(response.json().post.id)).toEqual([]);
+      expect(
+        (
+          await db.select().from(assetTable).where(eq(assetTable.id, inner.id))
+        )[0].retentionStatus,
+      ).toBe("temporary");
+    },
+  );
+
   it("rolls back promotion and relations on a later database failure, then reuses the uploaded URL", async () => {
     const a = await asset({
       retentionStatus: "temporary",

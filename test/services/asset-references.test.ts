@@ -36,6 +36,16 @@ describe("Markdown asset references", () => {
   });
 
   it.each([
+    "![![inner](/uploads/missing.png)](https://example.com/outer.png)",
+    "![![inner][i]][o]\n\n[i]: /uploads/missing.png\n[o]: https://example.com/outer.png",
+    "![![inner](pending-upload:nested)](https://example.com/outer.png)",
+  ])("extracts only the rendered outer image from %s", async (contentMd) => {
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "https://example.com/outer.png" },
+    ]);
+  });
+
+  it.each([
     ["/uploads/2026/a%20b.png?size=2#image", "internal"],
     ["/uploads/2026/a%28b%29.png?size=2#image", "internal"],
     ["/uploads/../secret.png", "invalid"],

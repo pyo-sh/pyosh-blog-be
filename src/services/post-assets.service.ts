@@ -46,15 +46,25 @@ export async function syncPostAssets(
 ): Promise<void> {
   const refs = await extractAssetReferences(next);
   const oldRefs = previous ? await extractAssetReferences(previous) : [];
-  const oldKeys = new Set<string>();
-  const oldInvalidUrls = new Set<string>();
+  // Legacy broken destinations may remain only in their original field.
+  // Relationship identity still uses the post/asset pair, independently of field.
+  const oldKeys = {
+    contentMd: new Set<string>(),
+    thumbnailUrl: new Set<string>(),
+  };
+  const oldInvalidUrls = {
+    contentMd: new Set<string>(),
+    thumbnailUrl: new Set<string>(),
+  };
   for (const ref of oldRefs) {
     const destination = resolveAssetDestination(
       ref.url,
       env.ASSET_PUBLIC_BASES,
     );
-    if (destination.kind === "internal") oldKeys.add(destination.storageKey);
-    else if (destination.kind === "invalid") oldInvalidUrls.add(ref.url);
+    if (destination.kind === "internal")
+      oldKeys[ref.field].add(destination.storageKey);
+    else if (destination.kind === "invalid")
+      oldInvalidUrls[ref.field].add(ref.url);
   }
   const resolved = refs.map((ref) => ({
     ref,
@@ -100,12 +110,12 @@ export async function syncPostAssets(
       continue;
     }
     if (destination.kind === "invalid") {
-      if (!oldInvalidUrls.has(ref.url))
+      if (!oldInvalidUrls[ref.field].has(ref.url))
         invalid.push({ ...ref, reason: "invalid" });
       continue;
     }
     const asset = assets.get(destination.storageKey);
-    const wasPresent = oldKeys.has(destination.storageKey);
+    const wasPresent = oldKeys[ref.field].has(destination.storageKey);
     let reason: InvalidAssetReference["reason"] | undefined;
     if (!asset || asset.retentionStatus === "deleted") reason = "missing";
     else if (asset.retentionStatus === "deleting") reason = "deleting";

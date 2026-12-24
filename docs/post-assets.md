@@ -28,9 +28,15 @@ The native `markdown-parser.cjs` bridge uses dynamic ESM imports on Node 20;
   `ASSET_PUBLIC_BASES=https://api.pyosh.com` before the combined server release.
 - Dot segments, encoded separators, repeated encodings, controls and ambiguous
   keys are rejected for newly referenced internal images. Existing broken
-  permanent destinations can remain in an existing post; adding a different
-  missing destination or creating a new post with one fails. Actual
+  permanent destinations can remain in their original field (`contentMd` or
+  `thumbnailUrl`), including canonical URL/query/fragment conversion to the same
+  storage key. Adding one to the other field, adding a different missing
+  destination, or creating a new post with one fails. A rejected request rolls
+  back the entire save. Repeating a destination within the same body is one
+  field/asset reference; positions and occurrence counts are not compared. Actual
   `pending-upload:` images always fail, including in historical posts.
+  Images nested inside an image description are alt text in the Markdown AST;
+  only the outer image contributes a rendered destination.
 - Temporary assets require `request.admin.id === uploadAdminId`, a completed
   upload, a present file, and an unexpired 72-hour upload window. Permanent assets
   are shared by all authenticated administrators. Client ID arrays are ignored.

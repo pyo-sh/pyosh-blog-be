@@ -48,7 +48,12 @@ export async function extractAssetReferences(input: {
     if (node.type === "definition" && !definitions.has(node.identifier!)) {
       definitions.set(node.identifier!, node.url!);
     }
-    if (node.children) {
+    // Image descriptions contribute alt text, never additional rendered images.
+    if (
+      node.children &&
+      node.type !== "image" &&
+      node.type !== "imageReference"
+    ) {
       for (let index = node.children.length - 1; index >= 0; index--)
         stack.push(node.children[index]);
     }
