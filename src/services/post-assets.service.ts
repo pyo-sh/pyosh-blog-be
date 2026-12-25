@@ -98,7 +98,7 @@ export async function syncPostAssets(
   const invalid: InvalidAssetReference[] = [];
   const fileExists = createAssetFileChecker();
   const ids = new Set<number>();
-  const promote = new Set<number>();
+  const promote = new Map<number, typeof assetTable.$inferSelect>();
   for (const { ref, destination } of resolved) {
     if (destination.kind === "external") continue;
     if (destination.kind === "pending") {
@@ -144,12 +144,11 @@ export async function syncPostAssets(
       continue;
     }
     ids.add(asset!.id);
-    if (asset!.retentionStatus === "temporary") promote.add(asset!.id);
+    if (asset!.retentionStatus === "temporary") promote.set(asset!.id, asset!);
   }
   if (invalid.length) throw HttpError.assetReferences(invalid);
   // Recheck expiration immediately before promotion, after filesystem checks.
-  for (const id of promote) {
-    const asset = [...assets.values()].find((item) => item.id === id)!;
+  for (const asset of promote.values()) {
     if (!asset.expiresAt || asset.expiresAt.getTime() <= Date.now()) {
       throw HttpError.assetReferences(
         resolved
@@ -166,7 +165,7 @@ export async function syncPostAssets(
     await tx
       .update(assetTable)
       .set({ retentionStatus: "permanent", expiresAt: null })
-      .where(inArray(assetTable.id, [...promote]));
+      .where(inArray(assetTable.id, [...promote.keys()]));
   const current = await tx
     .select()
     .from(postAssetTable)
