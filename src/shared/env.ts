@@ -16,6 +16,33 @@ const envSchema = z
 
     // 서버 설정
     SERVER_PORT: z.coerce.number().int().positive(),
+    ASSET_PUBLIC_BASES: z
+      .string()
+      .default("")
+      .transform((value) =>
+        value
+          .split(",")
+          .map((base) => base.trim())
+          .filter(Boolean),
+      )
+      .pipe(
+        z.array(
+          z
+            .string()
+            .url()
+            .refine((base) => {
+              const url = new URL(base);
+
+              return (
+                ["http:", "https:"].includes(url.protocol) &&
+                !url.username &&
+                !url.password &&
+                !url.search &&
+                !url.hash
+              );
+            }, "Asset bases must be HTTP(S) URLs without credentials, query or fragment"),
+        ),
+      ),
 
     // 클라이언트 설정
     CLIENT_PROTOCOL: z.string().min(1),

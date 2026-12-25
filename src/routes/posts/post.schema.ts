@@ -1,8 +1,12 @@
 import { z } from "zod";
 import { PaginationMetaSchema } from "@src/schemas/common";
+import { resolveAssetDestination } from "@src/services/asset-references";
+import { env } from "@src/shared/env";
 
 const isAllowedThumbnailUrl = (value: string): boolean => {
-  if (value.startsWith("/uploads/")) {
+  if (
+    resolveAssetDestination(value, env.ASSET_PUBLIC_BASES).kind !== "external"
+  ) {
     return true;
   }
 
@@ -26,6 +30,7 @@ const BooleanQueryParam = z
 const ThumbnailUrlInputSchema = z
   .string()
   .trim()
+  .max(500)
   .nullable()
   .transform((value) => (value === "" ? null : value))
   .refine((value) => value === null || isAllowedThumbnailUrl(value), {

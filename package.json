@@ -6,7 +6,7 @@
   "author": "pyo-sh <pygosky@gmail.com>",
   "scripts": {
     "dev": "NODE_ENV=development nodemon --spawn --exec ts-node -r tsconfig-paths/register ./src/server.ts",
-    "build": "NODE_ENV=production rm -rf ./build && pnpm tsc --project tsconfig.prod.json && pnpm tsc-alias -p tsconfig.prod.json",
+    "build": "NODE_ENV=production rm -rf ./build && pnpm tsc --project tsconfig.prod.json && pnpm tsc-alias -p tsconfig.prod.json && cp src/services/markdown-parser.cjs build/src/services/markdown-parser.cjs",
     "start": "NODE_ENV=production node ./build/src/server.js",
     "test": "NODE_ENV=test vitest run",
     "test:watch": "NODE_ENV=test vitest",
@@ -48,7 +48,10 @@
     "passport-google-oauth20": "^2.0.0",
     "pino": "^10.3.0",
     "pino-pretty": "^13.1.3",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
     "saxes": "^6.0.0",
+    "unified": "^11.0.5",
     "zod": "^3.25.76"
   },
   "devDependencies": {

@@ -23,12 +23,14 @@ import { postTagTable } from "@src/db/schema/post-tags";
 import { Post, postTable, NewPost } from "@src/db/schema/posts";
 import { statsDailyTable } from "@src/db/schema/stats";
 import { tagTable } from "@src/db/schema/tags";
+import { retryDeadlockedTransaction } from "@src/db/transaction-retry";
 import { HttpError } from "@src/errors/http-error";
 import {
   buildPublicReadablePostWhere,
   buildSearchIndexablePostWhere,
 } from "@src/routes/posts/post.visibility";
 import { TagService } from "@src/routes/tags/tag.service";
+import { syncPostAssets } from "@src/services/post-assets.service";
 import {
   buildPaginatedResponse,
   calculateOffset,
@@ -249,15 +251,12 @@ export class PostService {
   /**
    * 게시글 생성 (트랜잭션)
    */
-  async createPost(input: CreatePostInput): Promise<PostDetail> {
+  async createPost(
+    input: CreatePostInput,
+    adminId?: number,
+  ): Promise<PostDetail> {
     const runCreate = async () => {
-      // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
-      const tagIds: number[] =
-        input.tags && input.tags.length > 0
-          ? await this.tagService.getOrCreateTags(input.tags)
-          : [];
-
-      return await this.db.transaction(async (tx) => {
+      return await this.withPostTransaction(async (tx) => {
         // 1. status가 'published'이고 publishedAt이 없으면 자동 설정
         let publishedAt = input.publishedAt;
         if (input.status === "published" && !publishedAt) {
@@ -287,6 +286,11 @@ export class PostService {
 
         const [result] = await tx.insert(postTable).values(newPost);
         const postId = Number(result.insertId);
+
+        await syncPostAssets(tx, postId, newPost, undefined, adminId);
+        const tagIds = input.tags?.length
+          ? await this.tagService.getOrCreateTags(input.tags, tx)
+          : [];
 
         const resolvedSlug = await this.resolvePostSlug(
           tx,
@@ -330,21 +334,20 @@ export class PostService {
   /**
    * 게시글 수정 (트랜잭션)
    */
-  async updatePost(id: number, input: UpdatePostInput): Promise<PostDetail> {
+  async updatePost(
+    id: number,
+    input: UpdatePostInput,
+    adminId?: number,
+  ): Promise<PostDetail> {
     const runUpdate = async () => {
-      // MySQL REPEATABLE READ isolation 회피: 트랜잭션 시작 전에 태그 조회/생성
-      const newTagIds: number[] | undefined =
-        input.tags !== undefined
-          ? await this.tagService.getOrCreateTags(input.tags)
-          : undefined;
-
-      return await this.db.transaction(async (tx) => {
+      return await this.withPostTransaction(async (tx) => {
         // 1. 게시글 존재 확인
         const existing = await tx
           .select()
           .from(postTable)
           .where(eq(postTable.id, id))
-          .limit(1);
+          .limit(1)
+          .for("update");
 
         if (existing.length === 0) {
           throw HttpError.notFound("Post not found.");
@@ -352,6 +355,23 @@ export class PostService {
 
         const nextStatus = input.status ?? existing[0].status;
         const nextContentMd = input.contentMd ?? existing[0].contentMd;
+        await syncPostAssets(
+          tx,
+          id,
+          {
+            contentMd: nextContentMd,
+            thumbnailUrl:
+              input.thumbnailUrl !== undefined
+                ? input.thumbnailUrl
+                : existing[0].thumbnailUrl,
+          },
+          existing[0],
+          adminId,
+        );
+        const newTagIds =
+          input.tags !== undefined
+            ? await this.tagService.getOrCreateTags(input.tags, tx)
+            : undefined;
         const nextSummary =
           input.summary !== undefined ? input.summary : existing[0].summary;
         const nextPublishedAt =
@@ -990,6 +1010,12 @@ export class PostService {
     await run();
   }
 
+  private withPostTransaction<T>(
+    run: (tx: MySql2Database<typeof schema>) => Promise<T>,
+  ): Promise<T> {
+    return retryDeadlockedTransaction(() => this.db.transaction(run));
+  }
+
   /**
    * 고아 태그 삭제 (다른 게시글에서 사용하지 않는 태그)
    * post_tag_tb에서 tagIds가 참조되지 않으면 tag_tb에서 삭제한다.
@@ -1116,7 +1142,8 @@ export class PostService {
       .select({ id: postTable.id })
       .from(postTable)
       .where(eq(postTable.slug, preferredSlug))
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing.length === 0 || existing[0]?.id === excludeId) {
       return preferredSlug;
@@ -1137,7 +1164,8 @@ export class PostService {
         .select({ id: postTable.id })
         .from(postTable)
         .where(eq(postTable.slug, checkSlug))
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (existing.length === 0) {
         return false;
@@ -1295,7 +1323,8 @@ export class PostService {
         .select({ id: tagTable.id, name: tagTable.name, slug: tagTable.slug })
         .from(postTagTable)
         .innerJoin(tagTable, eq(postTagTable.tagId, tagTable.id))
-        .where(eq(postTagTable.postId, post.id));
+        .where(eq(postTagTable.postId, post.id))
+        .for("share");
       const [pageviewRow] = await tx
         .select({
           total: sql<number>`COALESCE(SUM(${statsDailyTable.pageviews}), 0)`,
@@ -1331,7 +1360,8 @@ export class PostService {
       .select({ id: tagTable.id, name: tagTable.name, slug: tagTable.slug })
       .from(postTagTable)
       .innerJoin(tagTable, eq(postTagTable.tagId, tagTable.id))
-      .where(eq(postTagTable.postId, post.id));
+      .where(eq(postTagTable.postId, post.id))
+      .for("share");
     const [pageviewRow] = await tx
       .select({
         total: sql<number>`COALESCE(SUM(${statsDailyTable.pageviews}), 0)`,

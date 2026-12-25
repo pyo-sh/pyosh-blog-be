@@ -1,9 +1,11 @@
+import { writeFile, unlink } from "node:fs/promises";
 import { FastifyInstance } from "fastify";
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { eq } from "drizzle-orm";
 import { createTestApp, cleanup, injectAuth } from "@test/helpers/app";
 import {
   seedAdmin,
+  seedAsset,
   seedCategory,
   seedComment,
   seedPost,
@@ -35,6 +37,9 @@ describe("Post Routes", () => {
       const cookie = await injectAuth(app);
       const category = await seedCategory();
 
+      await seedAsset({ storageKey: "my-first-post.jpg" });
+      await writeFile("uploads/my-first-post.jpg", Buffer.from("test image"));
+
       const response = await app.inject({
         method: "POST",
         url: "/admin/posts",
@@ -50,6 +55,7 @@ describe("Post Routes", () => {
       });
 
       expect(response.statusCode).toBe(201);
+      await unlink("uploads/my-first-post.jpg");
 
       const body = response.json();
       expect(body.post).toBeDefined();
@@ -1692,7 +1698,9 @@ describe("Post Routes", () => {
       });
 
       expect(response.statusCode).toBe(200);
-      const slugs = response.json().slugs.map((item: { slug: string }) => item.slug);
+      const slugs = response
+        .json()
+        .slugs.map((item: { slug: string }) => item.slug);
       expect(slugs).toContain(visible.slug);
       expect(slugs).not.toContain(noindex.slug);
     });

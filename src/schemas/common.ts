@@ -7,6 +7,24 @@ export const ErrorResponseSchema = z.object({
   statusCode: z.number().describe("HTTP 상태 코드"),
   error: z.string().describe("에러 유형"),
   message: z.string().describe("에러 메시지"),
+  code: z.string().optional(),
+  invalidReferences: z
+    .array(
+      z.object({
+        field: z.enum(["contentMd", "thumbnailUrl"]),
+        url: z.string(),
+        reason: z.enum([
+          "pending",
+          "expired",
+          "missing",
+          "deleting",
+          "uploading",
+          "invalid",
+        ]),
+        placeholderId: z.string().optional(),
+      }),
+    )
+    .optional(),
 });
 
 export type ErrorResponse = z.infer<typeof ErrorResponseSchema>;
