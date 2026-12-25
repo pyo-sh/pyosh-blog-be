@@ -79,6 +79,24 @@ describe("Markdown asset references", () => {
   });
 
   it.each([
+    ["http://api.test", "//api.test:80/uploads/a.png", "internal"],
+    ["http://api.test:80", "//api.test/uploads/a.png", "internal"],
+    ["https://api.test", "//api.test:443/uploads/a.png", "internal"],
+    ["https://api.test:443", "//api.test/uploads/a.png", "internal"],
+    ["http://api.test:443", "//api.test:443/uploads/a.png", "internal"],
+    ["https://api.test:80", "//api.test:80/uploads/a.png", "internal"],
+    ["http://api.test", "//api.test:443/uploads/a.png", "external"],
+    ["https://api.test", "//api.test:80/uploads/a.png", "external"],
+    ["http://api.test/api", "//api.test:80/api/uploads/a.png", "internal"],
+    ["http://api.test", "//api.test:80/uploads/%2e%2e/a.png", "invalid"],
+  ])("resolves %s against %s as %s", (base, url, kind) => {
+    const destination = resolveAssetDestination(url, [base]);
+    expect(destination.kind).toBe(kind);
+    if (kind === "internal")
+      expect(destination).toEqual({ kind: "internal", storageKey: "a.png" });
+  });
+
+  it.each([
     ["/uploads/2026/a%20b.png?size=2#image", "internal"],
     ["/uploads/2026/a%28b%29.png?size=2#image", "internal"],
     ["/uploads/../secret.png", "invalid"],

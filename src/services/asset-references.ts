@@ -168,7 +168,7 @@ export function resolveAssetDestination(
           (base) =>
             relative ||
             (schemeRelative
-              ? base.host === parsed.host
+              ? base.origin === new URL(url, base).origin
               : base.origin === parsed.origin),
         )
         .map((base) => base.pathname.replace(/\/$/, "")),

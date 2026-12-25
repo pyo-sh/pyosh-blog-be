@@ -41,7 +41,7 @@ import { syncPostAssets } from "@src/services/post-assets.service";
 vi.hoisted(() => {
   vi.stubEnv(
     "ASSET_PUBLIC_BASES",
-    "https://api.pyosh.com,https://site.test/api,https://site.test",
+    "https://api.pyosh.com,https://site.test/api,https://site.test,http://http.test",
   );
 });
 
@@ -259,6 +259,39 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
       ).statusCode,
     ).toBe(400);
   });
+
+  it.each(["//http.test:80", "//api.pyosh.com:443"])(
+    "validates and promotes scheme-relative default-port assets at %s",
+    async (origin) => {
+      const missing = await create({
+        thumbnailUrl: `${origin}/uploads/missing.png`,
+      });
+      expect(missing.statusCode, missing.body).toBe(409);
+      const otherAdmin = await seedAdmin({ username: "other" });
+      const a = await asset({
+        retentionStatus: "temporary",
+        uploadAdminId: otherAdmin.id,
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      const url = `${origin}${a.url}`;
+      const rejected = await create({ contentMd: `![](${url})` });
+      expect(rejected.statusCode, rejected.body).toBe(409);
+      expect(await db.select().from(postAssetTable)).toEqual([]);
+      expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+        "temporary",
+      );
+      await db
+        .update(assetTable)
+        .set({ uploadAdminId: adminId })
+        .where(eq(assetTable.id, a.id));
+      const saved = await create({ contentMd: `![](${url})`, thumbnailUrl: url });
+      expect(saved.statusCode, saved.body).toBe(201);
+      expect(await relations(saved.json().post.id)).toEqual([a.id]);
+      expect((await db.select().from(assetTable))[0].retentionStatus).toBe(
+        "permanent",
+      );
+    },
+  );
 
   it("rejects URLs that normalize into a trusted uploads namespace before bypassing ownership or promotion", async () => {
     const a = await asset({
