@@ -1,8 +1,9 @@
 import { createRequire } from "node:module";
+import { defaultTreeAdapter, parseFragment } from "parse5";
 
-/** Image destinations only: never render or rewrite the stored Markdown. */
 interface MarkdownNode {
   type: string;
+  value?: string;
   url?: string;
   identifier?: string;
   children?: MarkdownNode[];
@@ -33,17 +34,80 @@ export type InvalidAssetReference = AssetReference & {
   placeholderId?: string;
 };
 
-export async function extractAssetReferences(input: {
+type AssetReferenceInput = {
   contentMd: string;
   thumbnailUrl?: string | null;
-}): Promise<AssetReference[]> {
-  const parser = await (parserPromise ??= loadParser());
-  const tree = parser.parse(input.contentMd);
-  const definitions = new Map<string, string>();
-  const footnotes = new Map<string, MarkdownNode>();
-  const stack = [tree];
+};
+
+const UPLOAD_COMMENT_PREFIX = "pyosh-upload:";
+
+function collectPendingComments(
+  html: string,
+  pendingComments: Map<string, InvalidAssetReference>,
+) {
+  if (!html.includes(UPLOAD_COMMENT_PREFIX)) return;
+  const fragment = parseFragment(html, { sourceCodeLocationInfo: true });
+  const stack = [...fragment.childNodes].reverse();
   while (stack.length) {
     const node = stack.pop()!;
+    if (defaultTreeAdapter.isCommentNode(node) && node.sourceCodeLocation) {
+      const { startOffset, endOffset } = node.sourceCodeLocation;
+      const comment = html.slice(startOffset, endOffset);
+      if (!comment.startsWith("<!--")) continue;
+      const value = comment
+        .slice(4)
+        .replace(/--!?>$/, "")
+        .trim();
+      if (value.startsWith(UPLOAD_COMMENT_PREFIX)) {
+        // The prefix reserves the comment regardless of whether its ID is a UUID.
+        pendingComments.set(comment, {
+          field: "contentMd",
+          url: comment,
+          reason: "pending",
+          placeholderId: value.slice(UPLOAD_COMMENT_PREFIX.length).trim(),
+        });
+      }
+    }
+    const children =
+      "content" in node
+        ? node.content.childNodes
+        : "childNodes" in node
+          ? node.childNodes
+          : [];
+    for (let index = children.length - 1; index >= 0; index--)
+      stack.push(children[index]);
+  }
+}
+
+/** Rendered image destinations for reconciliation and historical URL checks. */
+export async function extractAssetReferences(
+  input: AssetReferenceInput,
+): Promise<AssetReference[]> {
+  return (await collectAssetReferences(input, false)).references;
+}
+
+/** Save validation also checks reserved comments throughout the Markdown source. */
+export function extractPostAssetReferences(input: AssetReferenceInput) {
+  return collectAssetReferences(input, true);
+}
+
+async function collectAssetReferences(
+  input: AssetReferenceInput,
+  includePendingComments: boolean,
+) {
+  const parser = await (parserPromise ??= loadParser());
+  const tree = parser.parse(input.contentMd);
+  const checkComments =
+    includePendingComments && input.contentMd.includes(UPLOAD_COMMENT_PREFIX);
+  const mainHtml: string[] = [];
+  const htmlContexts = [mainHtml];
+  const definitions = new Map<string, string>();
+  const footnotes = new Map<string, MarkdownNode>();
+  const stack = [{ node: tree, htmlContext: mainHtml }];
+  while (stack.length) {
+    const entry = stack.pop()!;
+    const { node } = entry;
+    let { htmlContext } = entry;
     const identifier = node.identifier?.toUpperCase();
     // Definition lookup is document-wide and first-wins, including definitions
     // inside unused footnotes, matching remark-rehype's renderer state.
@@ -53,6 +117,14 @@ export async function extractAssetReferences(input: {
     if (node.type === "footnoteDefinition" && !footnotes.has(identifier!)) {
       footnotes.set(identifier!, node);
     }
+    if (checkComments) {
+      if (node.type === "footnoteDefinition") {
+        htmlContext = [];
+        htmlContexts.push(htmlContext);
+      }
+      if (node.type === "html" && node.value !== undefined)
+        htmlContext.push(node.value);
+    }
     // Image descriptions contribute alt text, never additional rendered images.
     if (
       node.children &&
@@ -60,7 +132,7 @@ export async function extractAssetReferences(input: {
       node.type !== "imageReference"
     ) {
       for (let index = node.children.length - 1; index >= 0; index--)
-        stack.push(node.children[index]);
+        stack.push({ node: node.children[index], htmlContext });
     }
   }
   const references = new Map<string, AssetReference>();
@@ -108,7 +180,17 @@ export async function extractAssetReferences(input: {
       url: input.thumbnailUrl,
     });
 
-  return [...references.values()];
+  const pendingComments = new Map<string, InvalidAssetReference>();
+  // Raw text can span Markdown blocks. Each footnote has its own HTML context.
+  if (checkComments) {
+    for (const context of htmlContexts)
+      collectPendingComments(context.join("\n"), pendingComments);
+  }
+
+  return {
+    references: [...references.values()],
+    pendingComments: [...pendingComments.values()],
+  };
 }
 
 export type AssetDestination =

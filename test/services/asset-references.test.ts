@@ -1,10 +1,111 @@
 import { describe, expect, it } from "vitest";
 import {
   extractAssetReferences,
+  extractPostAssetReferences,
   resolveAssetDestination,
 } from "@src/services/asset-references";
 
 describe("Markdown asset references", () => {
+  it("reports reserved HTML comments across the document, including unused footnotes", async () => {
+    const comments = [
+      "<!-- pyosh-upload:11111111-2222-4333-8444-555555555555 -->",
+      "<!--\tpyosh-upload:  -->",
+      "<!--pyosh-upload:not a UUID?#\\part-->",
+      "<!-- pyosh-upload:footnote -->",
+    ];
+    const contentMd = [
+      comments[0],
+      `A paragraph with ${comments[1]} an inline comment.`,
+      `<div>\n${comments[2]}\n</div>`,
+      `[^unused]: ${comments[3]}`,
+      "![](/uploads/final.png)",
+    ].join("\n\n");
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [{ field: "contentMd", url: "/uploads/final.png" }],
+      pendingComments: comments.map((url, index) => ({
+        field: "contentMd",
+        reason: "pending",
+        url,
+        placeholderId: [
+          "11111111-2222-4333-8444-555555555555",
+          "",
+          "not a UUID?#\\part",
+          "footnote",
+        ][index],
+      })),
+    });
+    expect(await extractAssetReferences({ contentMd })).toEqual([
+      { field: "contentMd", url: "/uploads/final.png" },
+    ]);
+  });
+
+  it("ignores reservation examples outside HTML comments with the exact prefix", async () => {
+    const example = "<!-- pyosh-upload:example -->";
+    const contentMd = [
+      "Prose about pyosh-upload:example",
+      `Escaped \\${example}`,
+      "&lt;!-- pyosh-upload:example --&gt;",
+      "<!-- an ordinary comment about pyosh-upload:example -->",
+      "<!-- PYOSH-UPLOAD:example -->",
+      "<!-- Notes: <!-- pyosh-upload:nested --> -->",
+      `A code example: \`${example}\``,
+      `\`\`\`md\n${example}\n\`\`\``,
+      `    ${example}`,
+      `![${example}](https://example.com/image.png "${example}")`,
+      `<div title="${example}">attribute example</div>`,
+      `<script>\nconst sample = "${example}";\n</script>`,
+      `Inline <textarea>${example}</textarea> example.`,
+      "<!pyosh-upload:bogus-declaration>",
+    ].join("\n\n");
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [
+        { field: "contentMd", url: "https://example.com/image.png" },
+      ],
+      pendingComments: [],
+    });
+  });
+
+  it("preserves HTML raw text context across Markdown blocks", async () => {
+    const comment = "<!-- pyosh-upload:pending -->";
+    const contentMd = [
+      "<div><textarea>",
+      "<!-- pyosh-upload:example -->",
+      "</textarea></div>",
+      comment,
+    ].join("\n\n");
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [],
+      pendingComments: [
+        {
+          field: "contentMd",
+          url: comment,
+          reason: "pending",
+          placeholderId: "pending",
+        },
+      ],
+    });
+  });
+
+  it("isolates an unused footnote's raw text context from the main document", async () => {
+    const comment = "<!-- pyosh-upload:pending -->";
+    const contentMd = `[^unused]: Example <textarea>\n\n${comment}`;
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [],
+      pendingComments: [
+        {
+          field: "contentMd",
+          url: comment,
+          reason: "pending",
+          placeholderId: "pending",
+        },
+      ],
+    });
+  });
+
   it("extracts renderer image nodes, definitions, escapes and entities without rewriting input", async () => {
     const contentMd =
       '\uFEFF![nested [alt] and \\]](</uploads/a.png?x=1&amp;y=2> "title")\r\n' +

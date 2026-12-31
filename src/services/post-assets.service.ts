@@ -6,6 +6,7 @@ import { assetTable, postAssetTable } from "@src/db/schema";
 import { HttpError } from "@src/errors/http-error";
 import {
   extractAssetReferences,
+  extractPostAssetReferences,
   resolveAssetDestination,
   type InvalidAssetReference,
 } from "@src/services/asset-references";
@@ -44,7 +45,8 @@ export async function syncPostAssets(
   previous?: PostContent,
   adminId?: number,
 ): Promise<void> {
-  const refs = await extractAssetReferences(next);
+  const { references: refs, pendingComments } =
+    await extractPostAssetReferences(next);
   const oldRefs = previous ? await extractAssetReferences(previous) : [];
   // Legacy broken destinations may remain only in their original field.
   // Relationship identity still uses the post/asset pair, independently of field.
@@ -95,7 +97,7 @@ export async function syncPostAssets(
       .for("update");
     if (asset) assets.set(asset.storageKey, asset);
   }
-  const invalid: InvalidAssetReference[] = [];
+  const invalid: InvalidAssetReference[] = pendingComments;
   const fileExists = createAssetFileChecker();
   const ids = new Set<number>();
   const promote = new Map<number, typeof assetTable.$inferSelect>();

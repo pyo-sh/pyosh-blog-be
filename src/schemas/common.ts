@@ -12,7 +12,7 @@ export const ErrorResponseSchema = z.object({
     .array(
       z.object({
         field: z.enum(["contentMd", "thumbnailUrl"]),
-        url: z.string(),
+        url: z.string().describe("이미지 URL 또는 저장을 차단한 예약 주석"),
         reason: z.enum([
           "pending",
           "expired",
@@ -21,7 +21,12 @@ export const ErrorResponseSchema = z.object({
           "uploading",
           "invalid",
         ]),
-        placeholderId: z.string().optional(),
+        placeholderId: z
+          .string()
+          .optional()
+          .describe(
+            "예약 ID. 주석 ID의 양끝 공백은 제거하며 빈 문자열일 수 있음",
+          ),
       }),
     )
     .optional(),
