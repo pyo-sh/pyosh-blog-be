@@ -89,6 +89,23 @@ describe("Markdown asset references", () => {
     });
   });
 
+  it("isolates an unused footnote's raw text context from the main document", async () => {
+    const comment = "<!-- pyosh-upload:pending -->";
+    const contentMd = `[^unused]: Example <textarea>\n\n${comment}`;
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [],
+      pendingComments: [
+        {
+          field: "contentMd",
+          url: comment,
+          reason: "pending",
+          placeholderId: "pending",
+        },
+      ],
+    });
+  });
+
   it("extracts renderer image nodes, definitions, escapes and entities without rewriting input", async () => {
     const contentMd =
       '\uFEFF![nested [alt] and \\]](</uploads/a.png?x=1&amp;y=2> "title")\r\n' +

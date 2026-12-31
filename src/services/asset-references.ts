@@ -99,12 +99,15 @@ async function collectAssetReferences(
   const tree = parser.parse(input.contentMd);
   const checkComments =
     includePendingComments && input.contentMd.includes(UPLOAD_COMMENT_PREFIX);
-  const htmlFragments: string[] = [];
+  const mainHtml: string[] = [];
+  const htmlContexts = [mainHtml];
   const definitions = new Map<string, string>();
   const footnotes = new Map<string, MarkdownNode>();
-  const stack = [tree];
+  const stack = [{ node: tree, htmlContext: mainHtml }];
   while (stack.length) {
-    const node = stack.pop()!;
+    const entry = stack.pop()!;
+    const { node } = entry;
+    let { htmlContext } = entry;
     const identifier = node.identifier?.toUpperCase();
     // Definition lookup is document-wide and first-wins, including definitions
     // inside unused footnotes, matching remark-rehype's renderer state.
@@ -114,8 +117,14 @@ async function collectAssetReferences(
     if (node.type === "footnoteDefinition" && !footnotes.has(identifier!)) {
       footnotes.set(identifier!, node);
     }
-    if (checkComments && node.type === "html" && node.value !== undefined)
-      htmlFragments.push(node.value);
+    if (checkComments) {
+      if (node.type === "footnoteDefinition") {
+        htmlContext = [];
+        htmlContexts.push(htmlContext);
+      }
+      if (node.type === "html" && node.value !== undefined)
+        htmlContext.push(node.value);
+    }
     // Image descriptions contribute alt text, never additional rendered images.
     if (
       node.children &&
@@ -123,7 +132,7 @@ async function collectAssetReferences(
       node.type !== "imageReference"
     ) {
       for (let index = node.children.length - 1; index >= 0; index--)
-        stack.push(node.children[index]);
+        stack.push({ node: node.children[index], htmlContext });
     }
   }
   const references = new Map<string, AssetReference>();
@@ -172,9 +181,11 @@ async function collectAssetReferences(
     });
 
   const pendingComments = new Map<string, InvalidAssetReference>();
-  // A raw text element can span multiple Markdown HTML nodes.
-  if (htmlFragments.length)
-    collectPendingComments(htmlFragments.join("\n"), pendingComments);
+  // Raw text can span Markdown blocks. Each footnote has its own HTML context.
+  if (checkComments) {
+    for (const context of htmlContexts)
+      collectPendingComments(context.join("\n"), pendingComments);
+  }
 
   return {
     references: [...references.values()],
