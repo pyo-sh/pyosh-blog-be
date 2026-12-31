@@ -36,6 +36,7 @@ import {
   type BackfillEvent,
 } from "@src/services/post-assets-backfill";
 import { FileStorageService } from "@src/services/file-storage.service";
+import { cleanExpired } from "@src/services/asset-cleanup";
 import { syncPostAssets } from "@src/services/post-assets.service";
 
 vi.hoisted(() => {
@@ -992,18 +993,17 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
         (await tx.select().from(assetTable).where(eq(assetTable.id, a.id)))[0]
           .retentionStatus,
       ).toBe("temporary");
-      // Simulate #131's asset-only claim transaction after the candidate snapshot.
-      await db.transaction(async (claim) => {
-        await claim
-          .select()
-          .from(assetTable)
-          .where(eq(assetTable.id, a.id))
-          .for("update");
-        await claim
-          .update(assetTable)
-          .set({ retentionStatus: "deleting" })
-          .where(eq(assetTable.id, a.id));
-      });
+      const failed = await cleanExpired(
+        db,
+        {
+          deleteFile: async () => {
+            throw new Error("interrupted");
+          },
+        },
+        app.log,
+        a.expiresAt!,
+      );
+      expect(failed.failed).toBe(1);
       await expect(
         syncPostAssets(
           tx,

@@ -16,6 +16,7 @@ const envSchema = z
 
     // 서버 설정
     SERVER_PORT: z.coerce.number().int().positive(),
+    ASSET_CLEANUP_ENABLED: z.enum(["true", "false"]).default("false"),
     ASSET_PUBLIC_BASES: z
       .string()
       .default("")

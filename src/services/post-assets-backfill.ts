@@ -106,6 +106,11 @@ export async function backfillPostAssets(
               )
                 ? "ambiguous"
                 : "missing";
+            else if (
+              asset.retentionStatus === "deleted" ||
+              (asset.retentionStatus === "deleting" && !asset.cleanupClaimed)
+            )
+              reason = "missing";
             else if (asset.retentionStatus !== "permanent")
               reason = "unavailable";
             else if (!(await fileExists(asset.storageKey))) reason = "missing";
