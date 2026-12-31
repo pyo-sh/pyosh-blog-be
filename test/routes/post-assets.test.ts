@@ -438,6 +438,110 @@ describe("Post asset transactions (Fastify / MySQL)", () => {
     expect((await patch(old.id, { title: "metadata" })).statusCode).toBe(400);
   });
 
+  it.each(["draft", "archived", "published"])(
+    "rejects reserved upload comments on %s create and update without persisting partial changes",
+    async (status) => {
+      const existing = await asset();
+      const uploaded = await asset({
+        retentionStatus: "temporary",
+        uploadAdminId: adminId,
+        expiresAt: new Date(Date.now() + 3600_000),
+      });
+      const initial = await create({
+        contentMd: `![](${existing.url})`,
+        status: "draft",
+      });
+      expect(initial.statusCode, initial.body).toBe(201);
+      const { id } = initial.json().post;
+      const postsBefore = await db.select().from(postTable);
+      const [assetBefore] = await db
+        .select()
+        .from(assetTable)
+        .where(eq(assetTable.id, uploaded.id));
+      const placeholderId = randomUUID();
+      const comment = `<!-- pyosh-upload:${placeholderId} -->`;
+      const emptyComment = "<!-- pyosh-upload: -->";
+      const finalContentMd = `![](${uploaded.url})\n\nAn example: \`${comment}\``;
+      const payload = {
+        contentMd: `${finalContentMd}\n\n${comment}\n\n${emptyComment}`,
+        thumbnailUrl: uploaded.url,
+        status,
+        title: "Changed title",
+      };
+      const invalidReferences = [
+        { field: "contentMd", url: comment, reason: "pending", placeholderId },
+        {
+          field: "contentMd",
+          url: emptyComment,
+          reason: "pending",
+          placeholderId: "",
+        },
+      ];
+
+      for (const rejected of [
+        await create(payload),
+        await patch(id, payload),
+      ]) {
+        expect(rejected.statusCode, rejected.body).toBe(400);
+        expect(rejected.json()).toMatchObject({
+          code: "ASSET_REFERENCE_INVALID",
+          invalidReferences,
+        });
+      }
+      expect(await db.select().from(postTable)).toEqual(postsBefore);
+      expect(await relations(id)).toEqual([existing.id]);
+      expect(
+        await db
+          .select()
+          .from(assetTable)
+          .where(eq(assetTable.id, uploaded.id)),
+      ).toEqual([assetBefore]);
+
+      const saved = await patch(id, { ...payload, contentMd: finalContentMd });
+      expect(saved.statusCode, saved.body).toBe(200);
+      expect(saved.json().post).toMatchObject({
+        contentMd: finalContentMd,
+        status,
+        thumbnailUrl: uploaded.url,
+      });
+      expect(await relations(id)).toEqual([uploaded.id]);
+      const [assetAfter] = await db
+        .select()
+        .from(assetTable)
+        .where(eq(assetTable.id, uploaded.id));
+      expect(assetAfter).toMatchObject({
+        retentionStatus: "permanent",
+        expiresAt: null,
+      });
+    },
+  );
+
+  it("rejects status-only updates while a previously stored reserved comment remains", async () => {
+    const contentMd = "<!-- pyosh-upload:manual?#identifier -->";
+    const old = await seedPost(categoryId, { contentMd, status: "draft" });
+
+    for (const status of ["archived", "published"]) {
+      const result = await patch(old.id, { status });
+      expect(result.statusCode, result.body).toBe(400);
+      expect(result.json()).toMatchObject({
+        code: "ASSET_REFERENCE_INVALID",
+        invalidReferences: [
+          {
+            field: "contentMd",
+            url: contentMd,
+            reason: "pending",
+            placeholderId: "manual?#identifier",
+          },
+        ],
+      });
+    }
+    const [stored] = await db
+      .select()
+      .from(postTable)
+      .where(eq(postTable.id, old.id));
+    expect(stored).toMatchObject({ status: "draft", contentMd });
+  });
+
   it("allows retained historical missing URLs but refuses newly added missing or malformed internal URLs", async () => {
     const contentMd = "![old](/uploads/lost.png)";
     const old = await seedPost(categoryId, {
