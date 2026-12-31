@@ -99,16 +99,12 @@ async function collectAssetReferences(
   const tree = parser.parse(input.contentMd);
   const checkComments =
     includePendingComments && input.contentMd.includes(UPLOAD_COMMENT_PREFIX);
-  const htmlFragments: string[][] = [];
+  const htmlFragments: string[] = [];
   const definitions = new Map<string, string>();
   const footnotes = new Map<string, MarkdownNode>();
-  const stack: Array<{ node: MarkdownNode; inlineHtml?: string[] }> = [
-    { node: tree },
-  ];
+  const stack = [tree];
   while (stack.length) {
-    const entry = stack.pop()!;
-    const { node } = entry;
-    let { inlineHtml } = entry;
+    const node = stack.pop()!;
     const identifier = node.identifier?.toUpperCase();
     // Definition lookup is document-wide and first-wins, including definitions
     // inside unused footnotes, matching remark-rehype's renderer state.
@@ -118,21 +114,8 @@ async function collectAssetReferences(
     if (node.type === "footnoteDefinition" && !footnotes.has(identifier!)) {
       footnotes.set(identifier!, node);
     }
-    if (checkComments) {
-      if (
-        node.type === "paragraph" ||
-        node.type === "heading" ||
-        node.type === "tableCell"
-      ) {
-        // Inline tags and comments can be separate nodes in a raw text element.
-        inlineHtml = [];
-        htmlFragments.push(inlineHtml);
-      }
-      if (node.type === "html" && node.value !== undefined) {
-        if (inlineHtml) inlineHtml.push(node.value);
-        else htmlFragments.push([node.value]);
-      }
-    }
+    if (checkComments && node.type === "html" && node.value !== undefined)
+      htmlFragments.push(node.value);
     // Image descriptions contribute alt text, never additional rendered images.
     if (
       node.children &&
@@ -140,7 +123,7 @@ async function collectAssetReferences(
       node.type !== "imageReference"
     ) {
       for (let index = node.children.length - 1; index >= 0; index--)
-        stack.push({ node: node.children[index], inlineHtml });
+        stack.push(node.children[index]);
     }
   }
   const references = new Map<string, AssetReference>();
@@ -189,8 +172,9 @@ async function collectAssetReferences(
     });
 
   const pendingComments = new Map<string, InvalidAssetReference>();
-  for (const fragment of htmlFragments)
-    collectPendingComments(fragment.join("\n"), pendingComments);
+  // A raw text element can span multiple Markdown HTML nodes.
+  if (htmlFragments.length)
+    collectPendingComments(htmlFragments.join("\n"), pendingComments);
 
   return {
     references: [...references.values()],

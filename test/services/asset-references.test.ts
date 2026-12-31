@@ -67,6 +67,28 @@ describe("Markdown asset references", () => {
     });
   });
 
+  it("preserves HTML raw text context across Markdown blocks", async () => {
+    const comment = "<!-- pyosh-upload:pending -->";
+    const contentMd = [
+      "<div><textarea>",
+      "<!-- pyosh-upload:example -->",
+      "</textarea></div>",
+      comment,
+    ].join("\n\n");
+
+    expect(await extractPostAssetReferences({ contentMd })).toEqual({
+      references: [],
+      pendingComments: [
+        {
+          field: "contentMd",
+          url: comment,
+          reason: "pending",
+          placeholderId: "pending",
+        },
+      ],
+    });
+  });
+
   it("extracts renderer image nodes, definitions, escapes and entities without rewriting input", async () => {
     const contentMd =
       '\uFEFF![nested [alt] and \\]](</uploads/a.png?x=1&amp;y=2> "title")\r\n' +
