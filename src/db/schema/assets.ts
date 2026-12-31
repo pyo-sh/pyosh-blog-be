@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  datetime,
   check,
   index,
   int,
@@ -59,7 +60,7 @@ export const assetTable = mysqlTable(
       .default("permanent")
       .notNull(),
     cleanupClaimed: boolean("cleanup_claimed").notNull().default(false),
-    expiresAt: timestamp("expires_at"),
+    expiresAt: datetime("expires_at"),
     uploadAdminId: int("upload_admin_id"),
     attachmentId: varchar("attachment_id", { length: 36 }),
     uploadDigest: varchar("upload_digest", { length: 64 }),

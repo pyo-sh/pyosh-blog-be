@@ -192,3 +192,18 @@ Before rollback, disable cleanup on every instance, stop and drain workers,
 and keep the migration and tombstones. Do not restore old writers while claims
 are unresolved. Reconcile the database and volume from the same backup if
 restoration is necessary. Repeat verification before re-enabling.
+
+### Expiry migration preflight
+
+Before 0015 stop writers, back up the table and confirm that the migration
+connection uses the same MySQL session timezone as the previous upload writers.
+Compare `SELECT @@session.time_zone, @@system_time_zone` on both connections
+and check sample `CAST(expires_at AS CHAR)` values against the UTC deadlines
+returned by the upload API. Stop if they differ or writers used mixed zones.
+Reconcile affected rows against recorded upload responses before resuming.
+
+Drizzle wrote UTC wall time into a TIMESTAMP. Migration 0015 converts that
+displayed value to DATETIME in the old writer zone so later session changes
+cannot shift the deadline. Verify the same samples after migration. Do not
+change the database timezone as part of this rollout. Reservation age uses
+the Unix timestamp of the database-generated creation time.

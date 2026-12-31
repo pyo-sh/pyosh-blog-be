@@ -27,7 +27,7 @@ function eligible(now: Date) {
     and(
       eq(assets.retentionStatus, "reserved"),
       isNotNull(assets.attachmentId),
-      lte(assets.createdAt, new Date(now.getTime() - hour)),
+      sql`UNIX_TIMESTAMP(${assets.createdAt}) <= ${Math.floor((now.getTime() - hour) / 1000)}`,
     ),
     and(
       eq(assets.retentionStatus, "deleting"),

@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { AssetService } from "@src/routes/assets/asset.service";
 import { randomUUID } from "node:crypto";
 import {
   mkdtemp,
@@ -201,5 +203,38 @@ it("rechecks after concurrent promotion, reference insertion and upload completi
     });
     expect((await worker).removed).toBe(0);
     expect(await stat(row.file)).toBeTruthy();
+  }
+});
+
+it("allows unrelated cleanup after manual deletion leaves a historical image URL", async () => {
+  const a = await temp({ retentionStatus: "permanent", expiresAt: null });
+  const post = await seedPost((await seedCategory()).id, {
+    thumbnailUrl: "/uploads/" + a.storageKey,
+  });
+  await db.insert(postAssetTable).values({ postId: post.id, assetId: a.id });
+  await new AssetService(db, storage).deleteAssets([a.id]);
+  expect((await state(a.id)).retentionStatus).toBe("deleted");
+  const b = await temp();
+  expect(await runCleanup(storage, log, now)).toBe(true);
+  expect((await state(b.id)).retentionStatus).toBe("deleted");
+});
+
+it("preserves the advertised UTC deadline when migrating a +09:00 writer", async () => {
+  const session = await connection.getConnection();
+  try {
+    await session.query("SET time_zone = '+09:00'");
+    await session.query(
+      "CREATE TEMPORARY TABLE asset_tb (expires_at TIMESTAMP NULL)",
+    );
+    await session.query("INSERT INTO asset_tb VALUES ('2026-12-30 15:00:00')");
+    const migration = await readFile("drizzle/0015_asset_cleanup.sql", "utf8");
+    await session.query(migration.split("--> statement-breakpoint")[0]);
+    await session.query("SET time_zone = '+00:00'");
+    const [rows] = await session.query(
+      "SELECT CAST(expires_at AS CHAR) AS deadline FROM asset_tb",
+    );
+    expect(rows).toEqual([{ deadline: "2026-12-30 15:00:00" }]);
+  } finally {
+    session.destroy();
   }
 });
