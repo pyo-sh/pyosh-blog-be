@@ -58,6 +58,7 @@ export const assetTable = mysqlTable(
     ])
       .default("permanent")
       .notNull(),
+    cleanupClaimed: boolean("cleanup_claimed").notNull().default(false),
     expiresAt: timestamp("expires_at"),
     uploadAdminId: int("upload_admin_id"),
     attachmentId: varchar("attachment_id", { length: 36 }),
@@ -87,6 +88,11 @@ export const assetTable = mysqlTable(
     displayNameIdx: index("asset_display_name_idx").on(table.displayName),
   }),
 );
+
+export const cleanupRunTable = mysqlTable("asset_cleanup_run_tb", {
+  id: int("id").primaryKey(),
+  completedDay: varchar("completed_day", { length: 10 }).notNull(),
+});
 
 /**
  * Types

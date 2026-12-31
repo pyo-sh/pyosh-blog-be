@@ -52,6 +52,7 @@ import { createTagRoute } from "@src/routes/tags/tag.route";
 import { TagService } from "@src/routes/tags/tag.service";
 import { createUserRoute } from "@src/routes/user/user.route";
 import { UserService } from "@src/routes/user/user.service";
+import { registerAssetCleanup } from "@src/services/asset-cleanup";
 import { FileStorageService } from "@src/services/file-storage.service";
 import {
   getAppVersion,
@@ -294,6 +295,8 @@ export async function buildApp(): Promise<FastifyInstance> {
 
   // 업로드 디렉토리 생성
   await fileStorageService.ensureUploadDir();
+  if (env.ASSET_CLEANUP_ENABLED === "true")
+    registerAssetCleanup(fastify, fileStorageService);
 
   // 라우트 등록
   await fastify.register(createAuthRoute(adminService), {

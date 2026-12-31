@@ -152,3 +152,43 @@ definition therefore does not multiply disk checks or error response entries.
 #130 and #132 must be released together after integration verification. Merging
 this PR does not publish a release or deploy. Deploy the server before enabling
 the new client (#404). Enable #131 cleanup only after the new client is verified.
+
+## Temporary asset cleanup (#131)
+
+Leave `ASSET_CLEANUP_ENABLED=false` (default) on all instances until migrations
+through 0015, legacy permanent backfill, post reference verification, and the
+#404 editor rollout and compatibility checks have succeeded. Verify the shared
+upload volume and `ASSET_PUBLIC_BASES` on every instance. Stop old writers before
+backfill. Review legacy URL diagnostics and run the verify-only command above.
+Set `ASSET_CLEANUP_ENABLED=true` and restart to opt in. Startup can delete
+already expired files immediately. Take a consistent database and volume backup
+before enabling.
+
+Fastify checks the last completed Asia/Seoul date in `asset_cleanup_run_tb` on
+startup and at midnight (15:00 UTC the previous day). One catch-up pass covers
+all missed days. A database-scoped MySQL named lock serializes instances. The
+worker owns a dedicated session until completion or disconnect. Shutdown stops
+the timer and waits for the active pass before closing the database pool.
+Missing origins, verification failures, inconsistent post relationships and
+ambiguous, invalid, pending or unavailable references block the pass. Review
+the backfill diagnostics before retrying. External and historical missing URLs
+follow the #132 policy.
+
+Batches of 100 use an inclusive UTC expiry cutoff, fixed at the start of the
+pass. A failed editor reservation becomes eligible after one hour from creation.
+The writer holds its asset lock through file I/O and confirmation. Cleanup waits
+for that lock and rechecks state and relationships. Only recorded storage keys
+are used. An absent file is a successful unlink. Permanent reservations and
+manual deletion claims remain outside this job.
+
+Inspect the `Asset cleanup` log for day, removed, failed and skipped counts.
+Individual errors include the asset ID. Failed runs leave the date incomplete
+and retry after a minute, including lock timeouts and deadlocks. A committed
+`deleting` row with `cleanup_claimed=1` survives crashes and failed unlinks.
+After durable unlink the retained `deleted` tombstone prevents reuse of the
+attachment ID or storage key. Reattach with a fresh ID after expiry.
+
+Before rollback, disable cleanup on every instance, stop and drain workers,
+and keep the migration and tombstones. Do not restore old writers while claims
+are unresolved. Reconcile the database and volume from the same backup if
+restoration is necessary. Repeat verification before re-enabling.

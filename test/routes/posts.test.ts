@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { writeFile, unlink } from "node:fs/promises";
 import { FastifyInstance } from "fastify";
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
@@ -11,6 +12,7 @@ import {
   seedPost,
   truncateAll,
 } from "@test/helpers/seed";
+import { getUploadDir } from "@src/shared/uploads";
 import { db } from "@src/db/client";
 import { postTable, statsDailyTable, tagTable } from "@src/db/schema";
 
@@ -38,7 +40,8 @@ describe("Post Routes", () => {
       const category = await seedCategory();
 
       await seedAsset({ storageKey: "my-first-post.jpg" });
-      await writeFile("uploads/my-first-post.jpg", Buffer.from("test image"));
+      const file = join(getUploadDir(), "my-first-post.jpg");
+      await writeFile(file, Buffer.from("test image"));
 
       const response = await app.inject({
         method: "POST",
@@ -55,7 +58,7 @@ describe("Post Routes", () => {
       });
 
       expect(response.statusCode).toBe(201);
-      await unlink("uploads/my-first-post.jpg");
+      await unlink(file);
 
       const body = response.json();
       expect(body.post).toBeDefined();
