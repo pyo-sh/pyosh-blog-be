@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { AssetService } from "@src/routes/assets/asset.service";
 import { randomUUID } from "node:crypto";
 import {
@@ -19,7 +20,11 @@ import Fastify from "fastify";
 import { connection, db } from "@src/db/client";
 import { assetTable, postAssetTable, type NewAsset } from "@src/db/schema";
 import { FileStorageService } from "@src/services/file-storage.service";
-import { cleanExpired, runCleanup } from "@src/services/asset-cleanup";
+import {
+  cleanExpired,
+  registerAssetCleanup,
+  runCleanup,
+} from "@src/services/asset-cleanup";
 import {
   seedAsset,
   seedPost,
@@ -269,5 +274,64 @@ it("measures reservation age by epoch even in a +09:00 session", async () => {
     expect((await state(fresh.id)).retentionStatus).toBe("reserved");
   } finally {
     session.destroy();
+  }
+});
+
+it("backs off, resets at success, wakes at Seoul midnight and drains on close", async () => {
+  const app = Fastify();
+  const acquire = vi.spyOn(connection, "getConnection");
+  const fail = () => acquire.mockRejectedValueOnce(new Error("offline"));
+  fail();
+  fail();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.setSystemTime(+now - 240000);
+  const timers = vi.spyOn(globalThis, "setTimeout");
+  let release!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    registerAssetCleanup(app, storage);
+    await app.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acquire).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(119999);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    timers.mockClear();
+    await vi.advanceTimersByTimeAsync(1);
+    // Real MySQL completes asynchronously while the scheduler clock stays fixed.
+    for (
+      let i = 0;
+      i < 200 && !timers.mock.calls.some(([, ms]) => ms === 60000);
+      i++
+    )
+      await sleep(10);
+    expect(timers.mock.calls.some(([, ms]) => ms === 60000)).toBe(true);
+    fail();
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(acquire).toHaveBeenCalledTimes(4);
+    acquire.mockImplementationOnce(async () => {
+      await barrier;
+      throw new Error("offline");
+    });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(acquire).toHaveBeenCalledTimes(5);
+    let closed = false;
+    const closing = app.close().then(() => {
+      closed = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    release();
+    await closing;
+    await vi.advanceTimersByTimeAsync(86400000);
+    expect(acquire).toHaveBeenCalledTimes(5);
+  } finally {
+    release();
+    await app.close();
+    timers.mockRestore();
+    vi.useRealTimers();
   }
 });
