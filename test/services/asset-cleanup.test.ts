@@ -1,7 +1,7 @@
-import { readFile } from "node:fs/promises";
 import { AssetService } from "@src/routes/assets/asset.service";
 import { randomUUID } from "node:crypto";
 import {
+  readFile,
   mkdtemp,
   mkdir,
   writeFile,
@@ -11,7 +11,9 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql2";
+import * as schema from "@src/db/schema";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeEach, beforeAll, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import { connection, db } from "@src/db/client";
@@ -52,14 +54,20 @@ afterAll(async () => {
   vi.unstubAllEnvs();
 });
 async function temp(overrides: Partial<NewAsset> = {}) {
+  const { createdAt, ...values } = overrides;
   const row = await seedAsset({
     retentionStatus: "temporary",
     attachmentId: randomUUID(),
     uploadAdminId: 1,
     storageKey: "images/" + randomUUID() + ".png",
     expiresAt: now,
-    ...overrides,
+    ...values,
   });
+  if (createdAt)
+    await db
+      .update(assetTable)
+      .set({ createdAt: sql`FROM_UNIXTIME(${+createdAt / 1000})` })
+      .where(eq(assetTable.id, row.id));
   const file = storage.getFilePath(row.storageKey);
   files.push(file);
   await writeFile(file, "test");
@@ -234,6 +242,31 @@ it("preserves the advertised UTC deadline when migrating a +09:00 writer", async
       "SELECT CAST(expires_at AS CHAR) AS deadline FROM asset_tb",
     );
     expect(rows).toEqual([{ deadline: "2026-12-30 15:00:00" }]);
+  } finally {
+    session.destroy();
+  }
+});
+
+it("measures reservation age by epoch even in a +09:00 session", async () => {
+  const old = await temp({
+    retentionStatus: "reserved",
+    createdAt: new Date(+now - 3600000),
+    expiresAt: null,
+  });
+  const fresh = await temp({
+    retentionStatus: "reserved",
+    createdAt: new Date(+now - 3599000),
+    expiresAt: null,
+  });
+  const session = await connection.getConnection();
+  try {
+    await session.query("SET time_zone = '+09:00'");
+    const local = drizzle(session, { schema, mode: "default" });
+    expect(await cleanExpired(local, storage, log, now)).toMatchObject({
+      removed: 1,
+    });
+    expect((await state(old.id)).retentionStatus).toBe("deleted");
+    expect((await state(fresh.id)).retentionStatus).toBe("reserved");
   } finally {
     session.destroy();
   }

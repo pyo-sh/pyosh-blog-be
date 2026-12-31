@@ -134,8 +134,13 @@ export async function runCleanup(storage: Storage, log: Log, now = new Date()) {
           ["unavailable", "ambiguous", "pending", "invalid"].includes(
             event.reason,
           )
-        )
+        ) {
           unsafe = true;
+          log.warn(
+            { postId: event.postId, reason: event.reason },
+            "Asset cleanup blocked",
+          );
+        }
       },
     });
     if (unsafe || mismatches)
@@ -158,11 +163,14 @@ export function registerAssetCleanup(app: FastifyInstance, storage: Storage) {
   let timer: NodeJS.Timeout;
   let active: Promise<void> | undefined;
   let stopped = false;
+  let retryDelay = 60000;
   async function tick() {
     const now = new Date();
-    let delay = 60000;
+    let delay = retryDelay;
+    retryDelay = Math.min(hour, retryDelay * 2);
     try {
       if (await runCleanup(storage, app.log, now)) {
+        retryDelay = 60000;
         // Asia/Seoul midnight is 15:00 UTC. Catch up immediately on overrun.
         const next = new Date(now);
         next.setUTCHours(15, 0, 0, 0);

@@ -183,7 +183,8 @@ manual deletion claims remain outside this job.
 
 Inspect the `Asset cleanup` log for day, removed, failed and skipped counts.
 Individual errors include the asset ID. Failed runs leave the date incomplete
-and retry after a minute, including lock timeouts and deadlocks. A committed
+and retry after one minute, doubling the delay up to one hour per instance.
+Verification warnings include post IDs and reasons without URLs. A committed
 `deleting` row with `cleanup_claimed=1` survives crashes and failed unlinks.
 After durable unlink the retained `deleted` tombstone prevents reuse of the
 attachment ID or storage key. Reattach with a fresh ID after expiry.
